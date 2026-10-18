@@ -632,7 +632,7 @@
       if (images.frame) {
         var bgScale = Math.max(W / images.frame.width, H / images.frame.height);
         var bw = images.frame.width * bgScale, bh = images.frame.height * bgScale;
-        ctx.drawImage(images.frame, W * 604 / 912 - bw / 2, (H - bh) / 2, bw, bh);
+        ctx.drawImage(images.frame, W - bw, (H - bh) / 2, bw, bh);
       }
       var fit = Math.min(W / 912, H / 596);
       ctx.translate(W - 912 * fit, (H - 596 * fit) / 2); ctx.scale(fit, fit);
