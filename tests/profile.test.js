@@ -593,3 +593,23 @@ test('设置页 bridge 没有 net 时，所有网络业务使用传入的请求�
   assert.deepEqual(fake.calls.net.map(call => call.url), [PUBLIC_URL + '123456', FULL_URL, CHECKIN_URL, ICON_URL + '7.png']);
   assert.equal(fake.calls.net[1].timeoutMs, 180000);
 });
+
+
+test('公开 B35/B15 成绩入缓存，换号不沿用旧成绩', async () => {
+  const score = { song_id: 11561, title: 'おとせサンダー', type: 'DX', level_index: 4,
+    level: '13+', ds: 13.7, achievements: 100.8765, dxScore: 2917, rate: 'sssp', fc: 'app', fs: 'fsdp', ra: 308 };
+  const fake = createFakeBridge({
+    config: { settings: seededSettings() }, storage: { profile: decoratedProfile() },
+    routes: { [PUBLIC_URL + '123456']: jsonRoute({ nickname: '玩家', rating: 15158, b35: [score], b15: [{ ...score, song_id: 11562 }] }) }
+  });
+  const repo = MaiProfile.createRepository(fake.bridge);
+  const result = await repo.refreshPublic();
+  assert.equal(result.b35[0].song_id, 11561);
+  assert.equal(result.b15[0].song_id, 11562);
+  assert.equal(result.b35[0].achievements, 100.8765);
+  assert.equal(result.plateId, 559501);
+  assert.deepEqual((await repo.getProfile()).b35, result.b35);
+  await repo.saveSettings({ publicQq: '999' });
+  assert.deepEqual((await repo.getProfile()).b35, []);
+  assert.deepEqual((await repo.getProfile()).b15, []);
+});

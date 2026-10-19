@@ -8,15 +8,24 @@ function card({ snapshot = null } = {}) {
   let requests = 0, reads = 0, finish, saved = snapshot;
   const drawn = [];
   const listeners = {}, timers = new Map();
-  let timerId = 0, pull;
+  let timerId = 0, pull, renderOptions, page, rerolls = 0;
+  const storage = {};
   const repository = {
     async getProfile() { reads++; return { name: '缓存玩家', publicUpdatedAt: 0 }; },
     async getImages() { return {}; },
     refreshPublic() { requests++; return new Promise(resolve => { finish = resolve; }); }
   };
+  const document = { hidden: false };
   const window = {
-    MaiProfile: { createRepository: () => repository },
-    MaiRenderer: { create: () => ({ setProfile(profile, images) { drawn.push({ profile, images }); }, setRefreshState() {}, dispose() {}, size: { width: 912, height: 596 } }) },
+    document,
+    addEventListener(type, fn) { listeners[type] = fn; },
+    removeEventListener(type, fn) { if (listeners[type] === fn) delete listeners[type]; },
+    MaiProfile: { createRepository: () => repository, normalizePage: require('../src/shared/profile.js').normalizePage },
+    MaiRenderer: { create: (canvas, options) => {
+      renderOptions = options; page = options.page;
+      return { setPage(value) { page = value; }, rerollScore() { rerolls++; }, swipe() {}, tap() {},
+        setProfile(profile, images) { drawn.push({ profile, images }); }, setRefreshState() {}, dispose() {}, size: { width: 912, height: 596 } };
+    } },
     MaiPullRefresh: { attach: (canvas, options) => { pull = options; return () => {}; } },
     setInterval(fn) { timers.set(++timerId, fn); return timerId; },
     clearInterval(id) { timers.delete(id); },
@@ -31,9 +40,12 @@ function card({ snapshot = null } = {}) {
       readSnapshot() { return saved; },
       saveSnapshot(value) { saved = value; }
     },
-    config: { onChange(fn) { listeners.config = fn; } }
+    config: { onChange(fn) { listeners.config = fn; } },
+    storage: { async get(key) { return storage[key]; }, async set(key, value) { storage[key] = value; } }
   });
-  return { instance, listeners, timers, drawn, pull, get saved() { return saved; },
+  return { instance, listeners, timers, drawn, pull, storage, document,
+    get rerolls() { return rerolls; }, get page() { return page; },
+    flip(value) { page = value; renderOptions.onPageChange(value); }, get saved() { return saved; },
     get requests() { return requests; }, get reads() { return reads; },
     complete: () => finish() };
 }
@@ -87,5 +99,38 @@ test('startup draws the saved snapshot synchronously and saves the loaded profil
   assert.equal(c.drawn[0].images.icon, 'data:image/png;base64,AA');
   await settle();
   assert.equal(c.saved.profile.name, '缓存玩家');
+  c.instance.dispose();
+});
+
+
+test('a retained runtime reselects on visible notifications even when the host dropped hide, without network or page changes', async () => {
+  const c = card({ snapshot: { page: 2, profile: { name: '快照玩家' }, images: {} } });
+  await settle();
+  const reads = c.reads;
+  c.listeners.visibilitychange();
+  assert.equal(c.rerolls, 1, '宿主可能只送达亮屏通知');
+  c.document.hidden = true; c.listeners.visibilitychange();
+  assert.equal(c.rerolls, 1, '息屏不重抽');
+  c.document.hidden = false; c.listeners.visibilitychange();
+  assert.equal(c.rerolls, 2);
+  assert.equal(c.page, 2);
+  assert.equal(c.requests, 0);
+  assert.equal(c.reads, reads);
+  assert.equal(c.timers.size, 0);
+  c.instance.dispose();
+  assert.equal(c.listeners.visibilitychange, undefined);
+});
+
+test('wake restores the page synchronously; every flip updates snapshot and stored page', async () => {
+  const c = card({ snapshot: { page: 2, profile: { name: '快照玩家' }, images: {} } });
+  assert.equal(c.page, 2);
+  c.flip(1);
+  assert.equal(c.saved.page, 1, '不得等异步缓存读取后才保存页码');
+  assert.equal(c.storage.cardPage, 1);
+  await settle();
+  c.listeners.refresh();
+  await settle();
+  assert.equal(c.saved.page, 1, '刷新通知不重置页码');
+  assert.equal(c.requests, 0);
   c.instance.dispose();
 });

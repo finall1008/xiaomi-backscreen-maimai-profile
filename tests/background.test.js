@@ -10,10 +10,13 @@ function background({ qq = '123', response, saveSnapshot } = {}) {
   const bridge = {
     config: { async get() { return { publicQq: qq, autoRefresh: false, refreshIntervalMinutes: 120 }; } },
     storage: {
-      async get(key) { assert.equal(key, 'profile', '后台不得读取网关令牌'); return profile; },
+      async get(key) { assert.notEqual(key, 'gatewayToken', '后台不得读取网关令牌'); return key === 'cardPage' ? 2 : profile; },
       async set(key, value) { assert.equal(key, 'profile'); profile = value; }
     },
-    files: { async readText(path) { assert.equal(path, 'cache/images/icon-7.txt'); return 'data:image/png;base64,AA'; } },
+    files: { async readText(path) {
+      if (path === 'cache/images/icon-7.txt') return 'data:image/png;base64,AA';
+      throw new Error('not cached');
+    } },
     net: { async request(request) {
       calls.push(request);
       assert.equal(request.url, 'https://net.wmc.pub/api/player/' + qq);
@@ -42,6 +45,7 @@ test('background refresh fetches only public data and awaits a compatible cached
   await pending;
   assert.equal(b.snapshots.length, 1);
   const snapshot = b.snapshots[0];
+  assert.equal(snapshot.page, 2, '后台刷新保留上次翻页位置');
   assert.equal(snapshot.profile.name, '新玩家');
   assert.equal(snapshot.profile.rating, 15000);
   assert.equal(snapshot.profile.playCount, 12);

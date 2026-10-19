@@ -120,8 +120,36 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       classRank: 0,
       publicUpdatedAt: 0,
       fullUpdatedAt: 0,
-      account: ''
+      account: '',
+      b35: [],
+      b15: []
     };
+  }
+
+  // The public GET /api/player/{qq} returns top-level b35 and b15 arrays.
+  function normalizeScores(value, limit) {
+    if (!Array.isArray(value)) return [];
+    return value.slice(0, limit).filter(function (s) {
+      return s && Number(s.song_id) > 0 && Number(s.level_index) >= 0 && Number(s.level_index) <= 4;
+    }).map(function (s) {
+      return {
+        song_id: toInt(s.song_id, 0),
+        title: toText(s.title, ''),
+        type: toText(s.type, 'DX'),
+        level_index: toInt(s.level_index, 0),
+        level: toText(s.level, ''),
+        ds: Number(s.ds) || 0,
+        achievements: Number(s.achievements) || 0,
+        dxScore: toInt(s.dxScore, 0),
+        ra: toInt(s.ra, 0),
+        rate: toText(s.rate, ''),
+        fc: toText(s.fc, ''),
+        fs: toText(s.fs, '')
+      };
+    });
+  }
+  function normalizePage(value) {
+    return value === 1 || value === 2 ? value : 0;
   }
   function normalizeProfile(value) {
     var raw = value && typeof value === 'object' ? value : {};
@@ -140,6 +168,8 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     profile.publicUpdatedAt = toInt(raw.publicUpdatedAt, 0);
     profile.fullUpdatedAt = toInt(raw.fullUpdatedAt, 0);
     profile.account = toText(raw.account, '');
+    profile.b35 = normalizeScores(raw.b35, 35);
+    profile.b15 = normalizeScores(raw.b15, 15);
     return profile;
   }
   function normalizeSettings(value) {
@@ -173,7 +203,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     return raw;
   }
 
-  /** 公开接口只覆盖昵称、Rating、游玩次数和公开更新时间，装饰字段全部保留。 */
+  /** 合并公开摘要；成绩数组由 refreshPublic 单独归一化，装饰字段全部保留。 */
   function mergePublicProfile(previous, name, rating, playCount, updatedAt) {
     var merged = normalizeProfile(previous);
     merged.name = toText(name, merged.name);
@@ -407,6 +437,8 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         var previous = yield getProfile();
         var next = mergePublicProfile(previous, data.nickname, toInt(data.rating, previous.rating), data.play_count === undefined ? previous.playCount : toInt(data.play_count, previous.playCount), now());
         next.account = qq;
+        if (Array.isArray(data.b35)) next.b35 = normalizeScores(data.b35, 35);
+        if (Array.isArray(data.b15)) next.b15 = normalizeScores(data.b15, 15);
         yield ensureAccount(qq);
         yield writeProfile(next);
         return next;
@@ -538,6 +570,20 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
           var text = yield readCachedImage(cachePath(kind, id));
           if (text) images[kind] = text;
         }
+        // Read large files sequentially: the bridge batches responses with a size limit.
+        var glassProfile = yield readCachedImage(cachePath('glass-profile-v2', current.frameId));
+        var glassScore = yield readCachedImage(cachePath('glass-score-v2', current.frameId));
+        if (glassProfile) images.glassProfile = glassProfile;
+        if (glassScore) images.glassScore = glassScore;
+        if (current.b35.length || current.b15.length) {
+          try {
+            var display = JSON.parse(yield bridge.files.readText('cache/display-' + current.account + '.json'));
+            images.covers = display.covers;
+            images.coverIds = display.coverIds;
+            images.coverSize = display.coverSize;
+            images.songInfo = display.songInfo;
+          } catch (_) {/* Not yet prepared in the main-screen settings page. */}
+        }
         return images;
       });
       return _getImages.apply(this, arguments);
@@ -623,6 +669,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     emptyProfile: emptyProfile,
     normalizeProfile: normalizeProfile,
     normalizeSettings: normalizeSettings,
+    normalizePage: normalizePage,
     mergePublicProfile: mergePublicProfile,
     parseOfficialQr: parseOfficialQr,
     imageUrl: imageUrl,
@@ -646,37 +693,73 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 ;
 // src/shared/render.js
-/* Shared Canvas renderer. All paints, including image callbacks, run in RAF. */
+/* Shared rear-host / main-screen Canvas renderer. Every paint runs inside RAF. */
 (function (root) {
   'use strict';
 
   var tiers = [1000, 2000, 4000, 7000, 10000, 12000, 13000, 14000, 14500, 15000];
+  var labels = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'Re:MASTER'];
+  var colors = ['#168a48', '#d68a12', '#d53b53', '#853cc4', '#9958ad'];
+  var tints = ['#dff9e8', '#fff2d8', '#ffe4e9', '#f0e2ff', '#f6ecff'];
+  var grades = ['sssp', 'sss', 'ssp', 'ss', 'sp', 's', 'aaa', 'aa', 'a', 'bbb', 'bb', 'b', 'c', 'd'];
   function ratingTier(rating) {
     for (var i = 0; i < tiers.length; i++) if (rating < tiers[i]) return i + 1;
     return 11;
   }
+  function mix(a, b, t) {
+    return a + (b - a) * t;
+  }
+  function pageState(index) {
+    return {
+      expanded: index === 1 ? 1 : 0,
+      score: index === 2 ? 1 : 0
+    };
+  }
+  function ease(progress) {
+    if (progress <= 0 || progress >= 1) return progress;
+    var low = 0,
+      high = 1,
+      t = progress;
+    for (var i = 0; i < 14; i++) {
+      t = (low + high) / 2;
+      var x = 3 * (1 - t) * (1 - t) * t * .4 + 3 * (1 - t) * t * t * .2 + t * t * t;
+      if (x < progress) low = t;else high = t;
+    }
+    return 3 * (1 - t) * t * t + t * t * t;
+  }
   function create(canvas, options) {
     options = options || {};
-    var ctx = canvas.getContext('2d');
-    var W = root.CANVAS_W || canvas.width || 912;
-    var H = root.CANVAS_H || canvas.height || 596;
+    var ctx = canvas.getContext('2d'),
+      W = root.CANVAS_W || canvas.width || 912,
+      H = root.CANVAS_H || canvas.height || 596;
     var assetBase = options.assetBase || 'assets/';
     var profile = {},
+      dynamic = {},
       images = {},
       sources = {},
       pending = {},
       dead = false,
       frame = null;
+    var page = options.page === 1 || options.page === 2 ? options.page : 0;
+    var state = pageState(page),
+      animation = null,
+      drag = null,
+      selected = null,
+      selectedAccount = null;
     var refresh = {
       pull: 0,
       busy: false,
       message: ''
     };
+    var reduced = root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    function clock() {
+      return root.performance && root.performance.now ? root.performance.now() : Date.now();
+    }
     function requestDraw() {
       if (dead || frame !== null) return;
       frame = root.requestAnimationFrame(function () {
         frame = null;
-        if (!dead) draw();
+        if (!dead) draw(clock());
       });
     }
     function image(key, source) {
@@ -695,9 +778,10 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         requestDraw();
       };
       item.onerror = function () {
-        if (dead || pending[key] !== item) return;
-        delete pending[key];
-        requestDraw();
+        if (!dead && pending[key] === item) {
+          delete pending[key];
+          requestDraw();
+        }
       };
       item.src = source;
     }
@@ -710,33 +794,268 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       ctx.arcTo(x, y, x + w, y, r);
       ctx.closePath();
     }
-    function textFit(value, size, x, y, width, color) {
-      var text = String(value);
-      ctx.font = '600 ' + size + 'px sans-serif';
-      while (size > 12 && ctx.measureText(text).width > width) {
+    function text(value, size, x, y, width, color, weight, align) {
+      value = String(value);
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = align || 'left';
+      // The rear host accepts classic CSS weights, not arbitrary numeric weights.
+      weight = Math.round((weight || 600) / 100) * 100;
+      ctx.font = weight + ' ' + size + 'px sans-serif';
+      while (size > 10 && ctx.measureText(value).width > width) {
         size--;
-        ctx.font = '600 ' + size + 'px sans-serif';
+        ctx.font = weight + ' ' + size + 'px sans-serif';
       }
       ctx.fillStyle = color;
-      ctx.fillText(text, x, y);
+      ctx.fillText(value, x, y);
     }
-    function drawRating() {
-      var x = 511,
-        y = 260,
-        scale = 350 / 664;
-      if (images.rating) ctx.drawImage(images.rating, x, y, 350, 130 * scale);
+    function paint(key, x, y, w, h) {
+      if (images[key]) ctx.drawImage(images[key], x, y, w, h);
+    }
+    function rating(x, y, w) {
+      var scale = w / 664;
       var digits = String(Math.max(0, Math.floor(profile.rating || 0))).padStart(5, '0');
       if (!images.rating || digits.length > 5) {
-        ctx.textAlign = 'left';
-        textFit('Rating ' + (profile.rating || 0), 32, 512, 290, 342, '#252233');
+        text(profile.rating || 0, w / 10, x, y + w * .1, w, '#252233');
         return;
       }
-      for (var i = 0; i < 5; i++) {
-        var digit = images['d' + digits[i]];
-        if (digit) ctx.drawImage(digit, x + (85 * 664 / 186 + i * 15 * 664 / 186) * scale, y + 8 * 130 / 35 * scale, 17 * 664 / 186 * scale, 20 * 130 / 35 * scale);
+      paint('rating', x, y, w, 130 * scale);
+      for (var i = 0; i < 5; i++) paint('d' + digits[i], x + (85 * 664 / 186 + i * 15 * 664 / 186) * scale, y + 8 * 130 / 35 * scale, 17 * 664 / 186 * scale, 20 * 130 / 35 * scale);
+    }
+    function glassPanel(key, y, h, r, tint) {
+      var x = 320,
+        w = 568;
+      ctx.save();
+      ctx.shadowColor = '#192d4540';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 7;
+      ctx.fillStyle = '#ffffff70';
+      round(x, y, w, h, r);
+      ctx.fill();
+      ctx.restore();
+      ctx.save();
+      round(x, y, w, h, r);
+      ctx.clip();
+      paint(key, x, y, w, h);
+      var wash = ctx.createLinearGradient(x, y, x + w, y + h);
+      wash.addColorStop(0, '#ffffff66');
+      wash.addColorStop(.45, '#ffffff12');
+      wash.addColorStop(1, tint + '55');
+      ctx.fillStyle = wash;
+      ctx.fillRect(x, y, w, h);
+      ctx.restore();
+      var rim = ctx.createLinearGradient(x, y, x + w, y + h);
+      rim.addColorStop(0, '#ffffffe0');
+      rim.addColorStop(.35, '#ffffff65');
+      rim.addColorStop(.65, '#ffffff25');
+      rim.addColorStop(1, '#ffffff90');
+      ctx.strokeStyle = rim;
+      ctx.lineWidth = 1;
+      round(x + .5, y + .5, w - 1, h - 1, r);
+      ctx.stroke();
+    }
+    function sharedProfile(t) {
+      var bend = Math.sin(Math.PI * t);
+      ctx.save();
+      ctx.globalAlpha = t * t;
+      if (t > 0) glassPanel('glassProfile', 169, 190, 17, '#f6ecff');
+      ctx.restore();
+      var x = mix(330, 343, t),
+        y = mix(52, 191, t),
+        size = mix(76, 146, t),
+        radius = mix(4, 11, t);
+      ctx.save();
+      round(x, y, size, size, radius);
+      ctx.clip();
+      paint('icon', x, y, size, size);
+      ctx.restore();
+      ctx.save();
+      ctx.globalAlpha = 1 - t;
+      ctx.strokeStyle = '#ffffffda';
+      ctx.lineWidth = 2;
+      round(x, y, size, size, radius);
+      ctx.stroke();
+      ctx.restore();
+      var nameX = mix(416, 512, t),
+        nameY = mix(93, 220, t) - 20 * bend;
+      ctx.save();
+      ctx.globalAlpha = Math.pow(1 - t, 2);
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = 'rgba(93,101,78,.42)';
+      ctx.lineWidth = .8;
+      round(nameX - 8, nameY - 17, mix(228, 358, t), 34, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      text(profile.name || '舞萌背屏', mix(25.5, 38, t), nameX, nameY, mix(212, 342, t), '#252233', mix(500, 600, t));
+      var u = 1 - t;
+      var ratingX = u * u * u * 408 + 3 * u * u * t * 920 + 3 * u * t * t * 640 + t * t * t * 511;
+      rating(ratingX, mix(52, 260, t) - 30 * bend * u, mix(112, 350, t * t));
+      if (profile.title) {
+        var titleX = mix(408, 320, t),
+          titleY = mix(112, 381, t),
+          titleWidth = mix(228, 568, t),
+          titleHeight = mix(16, 53, t);
+        paint('title', titleX, titleY, titleWidth, titleHeight);
+        text(profile.title, mix(9.2, 23, t), titleX + titleWidth / 2, mix(120, 407, t), mix(212, 530, t), '#28272d', 600, 'center');
+      }
+      // Keep the existing full-profile rank decorations on page two.
+      if (t > 0 && profile.fullUpdatedAt) {
+        ctx.save();
+        ctx.globalAlpha = t * t;
+        var bx = 512;
+        if (profile.courseRank && images.course) {
+          paint('course', bx, 444, 112, 45);
+          bx += 128;
+        }
+        if (profile.classRank) paint('class', bx, 435, 92, 55);
+        ctx.restore();
       }
     }
-    function draw() {
+    function achievement(value, size, x, y, width) {
+      ctx.save();
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.font = '900 ' + size + 'px "Arial Black", sans-serif';
+      while (size > 10 && ctx.measureText(value).width > width) {
+        size--;
+        ctx.font = '900 ' + size + 'px "Arial Black", sans-serif';
+      }
+      var measured = ctx.measureText(value).width;
+      ctx.strokeStyle = '#fffdf0';
+      ctx.lineWidth = size * .15;
+      ctx.strokeText(value, x, y);
+      ctx.strokeStyle = '#ef8610';
+      ctx.lineWidth = size * .085;
+      ctx.strokeText(value, x, y);
+      var gold = ctx.createLinearGradient(0, y - size / 2, 0, y + size / 2);
+      gold.addColorStop(0, '#fff99b');
+      gold.addColorStop(.48, '#ffe746');
+      gold.addColorStop(1, '#ffd01a');
+      ctx.fillStyle = gold;
+      ctx.fillText(value, x, y);
+      ctx.restore();
+      return measured;
+    }
+    function scoreCard() {
+      var s = selected,
+        index = s ? s.level_index : 3;
+      glassPanel('glassScore', 154, 394, 22, tints[index]);
+      if (!s) {
+        text('尚无 B35 / B15 成绩', 30, 604, 315, 510, '#51405f', 700, 'center');
+        return;
+      }
+      var info = (dynamic.songInfo || {})[s.song_id] || {},
+        cover = (dynamic.coverIds || []).indexOf(s.song_id);
+      ctx.save();
+      round(340, 174, 156, 156, 10);
+      ctx.clip();
+      var cell = dynamic.coverSize || 96;
+      if (cover >= 0 && images.covers) ctx.drawImage(images.covers, cover % 10 * cell, Math.floor(cover / 10) * cell, cell, cell, 340, 174, 156, 156);
+      ctx.restore();
+      text(s.title, 34, 518, 193, 350, '#252331', 800);
+      text(info.artist || '', 19, 519, 235, 347, '#5f576c', 550);
+      ctx.fillStyle = colors[index];
+      round(518, 261, 170, 32, 7);
+      ctx.fill();
+      text(labels[index], 18, 603, 277, 154, '#fff', 800, 'center');
+      text(s.level, 48, 518, 322, 105, colors[index], 850);
+      text('/ ' + s.ds.toFixed(1), 20, 632, 326, 100, '#766880');
+      ctx.fillStyle = '#fff4d9';
+      round(819, 304, 49, 28, 7);
+      ctx.fill();
+      text(s.type, 17, 843.5, 318, 40, '#e99512', 850, 'center');
+      ctx.strokeStyle = '#ffffffb0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(340, 350);
+      ctx.lineTo(868, 350);
+      ctx.stroke();
+      text('ACHIEVEMENT', 12, 340, 373, 250, '#73657e', 750);
+      var percentX = 337 + achievement(Number(s.achievements).toFixed(4), 54, 337, 419, 331) + 5;
+      achievement('%', 26, percentX, 429, 32);
+      paint('grade', 725, 366, 130, 130 * 31 / 68);
+      paint('fc', 779, 423, 40, 40 * 47 / 42);
+      paint('fs', 828, 423, 40, 40 * 47 / 42);
+      ctx.strokeStyle = '#ffffff90';
+      ctx.beginPath();
+      ctx.moveTo(340, 468);
+      ctx.lineTo(868, 468);
+      ctx.stroke();
+      text('DX SCORE', 12, 340, 486, 120, '#73657e', 750);
+      var max = info.maxDx && info.maxDx[index];
+      text(s.dxScore + (max ? ' / ' + max : ''), 25, 340, 516, 345, '#3c344d', 750);
+      text('RA', 12, 709, 485, 50, '#716174', 800);
+      text(s.ra, 48, 863, 514, 150, '#51405f', 850, 'right');
+    }
+    function sample(now) {
+      if (!animation) return;
+      var progress = Math.min(1, Math.max(0, (now - animation.start) / animation.duration)),
+        t = ease(progress);
+      state = {
+        expanded: mix(animation.from.expanded, animation.to.expanded, t),
+        score: mix(animation.from.score, animation.to.score, t)
+      };
+      if (progress === 1) {
+        state = animation.to;
+        animation = null;
+      }
+    }
+    function animateTo(target) {
+      var now = clock();
+      sample(now);
+      var distance = Math.max(Math.abs(target.expanded - state.expanded), Math.abs(target.score - state.score));
+      animation = distance && !reduced ? {
+        from: state,
+        to: target,
+        start: now,
+        duration: 680 * Math.max(.35, Math.sqrt(distance))
+      } : null;
+      if (!animation) state = target;
+      requestDraw();
+    }
+    function setPage(value, immediate) {
+      var next = Math.max(0, Math.min(2, Math.round(value))),
+        changed = next !== page;
+      page = next;
+      drag = null;
+      if (immediate) {
+        animation = null;
+        state = pageState(page);
+        requestDraw();
+      } else animateTo(pageState(page));
+      if (changed && !immediate && options.onPageChange) options.onPageChange(page);
+    }
+    function swipe(dx, finish, cancel) {
+      if (!drag) {
+        sample(clock());
+        drag = {
+          page: page,
+          from: state
+        };
+      }
+      var origin = drag.page,
+        next = Math.max(0, Math.min(2, origin + (dx < 0 ? 1 : -1)));
+      if (finish) {
+        setPage(!cancel && Math.abs(dx) >= 60 ? next : origin);
+        return;
+      }
+      if (reduced) return;
+      var t = Math.min(1, Math.abs(dx) / 240),
+        a = drag.from,
+        b = pageState(next);
+      animation = null;
+      state = {
+        expanded: mix(a.expanded, b.expanded, t),
+        score: mix(a.score, b.score, t)
+      };
+      requestDraw();
+    }
+    function tap(x, y) {
+      if (y >= 552 && y <= 596 && x >= 562 && x <= 646) setPage(Math.max(0, Math.min(2, Math.round((x - 580) / 24))));
+    }
+    function draw(now) {
+      sample(now);
       ctx.save();
       if (ctx.setTransform) ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.globalAlpha = 1;
@@ -753,62 +1072,56 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       ctx.translate(W - 912 * fit, (H - 596 * fit) / 2);
       ctx.scale(fit, fit);
       ctx.save();
-      ctx.translate(0, refresh.pull * 0.35);
-      if (images.plate) ctx.drawImage(images.plate, 320, 44, 568, 568 * images.plate.height / images.plate.width);
-      ctx.fillStyle = 'rgba(255,255,255,.55)';
-      round(320, 169, 568, 190, 17);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,.65)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      if (images.icon) {
+      ctx.translate(0, refresh.pull * .35);
+      if (images.plate) paint('plate', 320, 44, 568, 568 * images.plate.height / images.plate.width);
+      if (state.score > 0) {
         ctx.save();
-        round(343, 191, 146, 146, 11);
-        ctx.clip();
-        ctx.drawImage(images.icon, 343, 191, 146, 146);
+        ctx.globalAlpha = state.score;
+        scoreCard();
         ctx.restore();
       }
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      var hasProfile = !!(profile.name || profile.publicUpdatedAt || profile.fullUpdatedAt);
-      textFit(profile.name || '舞萌背屏', 38, 512, 220, 342, '#252233');
-      if (hasProfile) drawRating();else textFit('尚未配置账号', 24, 512, 290, 342, '#625b70');
-      if (profile.title) {
-        if (images.title) ctx.drawImage(images.title, 320, 381, 568, 53);
-        ctx.textAlign = 'center';
-        textFit(profile.title, 23, 604, 407, 530, '#28272d');
-      }
-      if (profile.fullUpdatedAt) {
-        var bx = 512;
-        if (images.course && profile.courseRank) {
-          ctx.drawImage(images.course, bx, 444, 112, 45);
-          bx += 128;
-        }
-        if (images.class && profile.classRank) ctx.drawImage(images.class, bx, 435, 92, 55);
-      }
+      sharedProfile(state.expanded);
       ctx.restore();
+      for (var d = 0; d < 3; d++) {
+        ctx.fillStyle = d === page ? '#ffffff' : 'rgba(255,255,255,.45)';
+        ctx.beginPath();
+        ctx.arc(580 + 24 * d, 573, d === page ? 4 : 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
       var status = refresh.busy ? refresh.message || '正在刷新公开资料…' : refresh.message;
       if (refresh.pull > 0) status = refresh.pull >= 64 ? '松手刷新 · 免费' : '下拉刷新 · 免费';
       if (status) {
         ctx.fillStyle = 'rgba(255,255,255,.94)';
         round(352, 518, 504, 48, 16);
         ctx.fill();
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        textFit(status, 22, 604, 542, 470, '#51456b');
+        text(status, 22, 604, 542, 470, '#51456b', 600, 'center');
       }
       ctx.restore();
+      if (animation) requestDraw();
     }
     function setProfile(value, dynamicImages) {
       profile = value || {};
-      dynamicImages = dynamicImages || {};
+      dynamic = dynamicImages || {};
       var color = String(profile.titleColor || 'normal').toLowerCase();
       if (['normal', 'bronze', 'silver', 'gold', 'rainbow'].indexOf(color) < 0) color = 'normal';
       image('rating', assetBase + 'rating-' + String(ratingTier(profile.rating || 0)).padStart(2, '0') + '.png');
       image('title', assetBase + 'title-' + color + '.png');
-      ['icon', 'plate', 'frame', 'course', 'class'].forEach(function (key) {
-        image(key, dynamicImages[key]);
+      ['icon', 'plate', 'frame', 'course', 'class', 'glassProfile', 'glassScore', 'covers'].forEach(function (key) {
+        image(key, dynamic[key]);
       });
+      var pool = (profile.b35 || []).concat(profile.b15 || []);
+      var current = selected && selectedAccount === profile.account && pool.filter(function (s) {
+        return s.song_id === selected.song_id && s.level_index === selected.level_index;
+      })[0];
+      selected = current || (pool.length ? pool[Math.floor(Math.random() * pool.length)] : null);
+      selectedAccount = profile.account;
+      var grade = selected && selected.rate,
+        fc = selected && selected.fc,
+        fs = selected && selected.fs;
+      image('grade', grades.indexOf(grade) >= 0 ? assetBase + 'music_icon_' + grade + '.png' : '');
+      image('fc', ['fc', 'fcp', 'ap', 'app'].indexOf(fc) >= 0 ? assetBase + 'music_icon_' + fc + '.png' : '');
+      fs = fs === 'fsd' ? 'fdx' : fs === 'fsdp' ? 'fdxp' : fs;
+      image('fs', ['sync', 'fs', 'fsp', 'fdx', 'fdxp'].indexOf(fs) >= 0 ? assetBase + 'music_icon_' + fs + '.png' : '');
       requestDraw();
     }
     function dispose() {
@@ -822,6 +1135,16 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     setProfile({});
     return {
       setProfile: setProfile,
+      rerollScore: function () {
+        selected = null;
+        setProfile(profile, dynamic);
+      },
+      setPage: setPage,
+      getPage: function () {
+        return page;
+      },
+      swipe: swipe,
+      tap: tap,
       setRefreshState: function (value) {
         Object.keys(value).forEach(function (key) {
           refresh[key] = value[key];
@@ -901,12 +1224,14 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         } catch (_) {/* Already released by host. */}
       }
       spring(gesture.pull);
+      if (gesture.direction === 'horizontal' && options.onSwipe) options.onSwipe(gesture.dx, true, !allowRefresh);
+      if (allowRefresh && !gesture.direction && options.onTap) options.onTap(gesture.x, gesture.y);
       if (allowRefresh && gesture.direction === 'down' && gesture.pull >= 64 && options.canRefresh()) {
         options.onRefresh();
       }
     }
     function down(event) {
-      if (active || event.isPrimary === false || event.button !== undefined && event.button !== 0 || !options.canRefresh()) return;
+      if (active || event.isPrimary === false || event.button !== undefined && event.button !== 0 || !options.canRefresh() && !options.onSwipe) return;
       var p = point(event);
       if (!inside(p)) return;
       stopRebound();
@@ -916,6 +1241,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         x: p.x,
         y: p.y,
         pull: 0,
+        dx: 0,
         direction: '',
         captured: false
       };
@@ -936,7 +1262,13 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         return;
       }
       if (!active.direction && Math.max(Math.abs(dx), Math.abs(dy)) > 12) {
-        active.direction = dy > 0 && Math.abs(dy) > Math.abs(dx) ? 'down' : 'ignore';
+        active.direction = Math.abs(dx) > Math.abs(dy) && options.onSwipe ? 'horizontal' : dy > 0 && Math.abs(dy) > Math.abs(dx) && options.canRefresh() ? 'down' : 'ignore';
+      }
+      active.dx = dx;
+      if (active.direction === 'horizontal') {
+        options.onSwipe(dx, false, false);
+        if (event.preventDefault) event.preventDefault();
+        return;
       }
       if (active.direction !== 'down') return;
       active.pull = Math.max(0, Math.min(96, dy * 0.5));
@@ -988,13 +1320,40 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
 
   function start(canvas, bridge) {
     if (root.__maiCardDispose) root.__maiCardDispose();
-    var renderer = root.MaiRenderer.create(canvas, {
-      assetBase: 'assets/'
-    });
+    var snapshot = bridge && bridge.card.readSnapshot();
+    var page = root.MaiProfile.normalizePage(snapshot && snapshot.page);
+    var cachedProfile = snapshot && snapshot.profile,
+      cachedImages = snapshot && snapshot.images || {};
     var dead = false,
       busy = false,
       loadRevision = 0,
-      clearMessage = null;
+      clearMessage = null,
+      pageRevision = 0;
+    function saveSnapshot() {
+      if (!cachedProfile || dead) return;
+      var pending = bridge.card.saveSnapshot({
+        profile: cachedProfile,
+        images: cachedImages,
+        page: page
+      });
+      if (pending && pending.catch) pending.catch(function (error) {
+        message(error.message || '快照保存失败');
+      });
+    }
+    function pageChanged(value) {
+      page = value;
+      pageRevision++;
+      // saveSnapshot updates the host's local snapshot synchronously, before sleep.
+      saveSnapshot();
+      bridge.storage.set('cardPage', page).catch(function (error) {
+        message(error.message || '页码保存失败');
+      });
+    }
+    var renderer = root.MaiRenderer.create(canvas, {
+      assetBase: 'assets/',
+      page: page,
+      onPageChange: pageChanged
+    });
     if (!bridge) {
       renderer.setRefreshState({
         message: '未连接卡片桥'
@@ -1026,14 +1385,12 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         var revision = ++loadRevision;
         var profile = yield repository.getProfile();
         if (dead || revision !== loadRevision) return;
-        renderer.setProfile(profile, {});
         var images = yield repository.getImages(profile);
         if (dead || revision !== loadRevision) return;
+        cachedProfile = profile;
+        cachedImages = images;
         renderer.setProfile(profile, images);
-        bridge.card.saveSnapshot({
-          profile: profile,
-          images: images
-        });
+        saveSnapshot();
       });
       return _loadCache.apply(this, arguments);
     }
@@ -1074,7 +1431,9 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
           pull: pull
         });
       },
-      onRefresh: refresh
+      onRefresh: refresh,
+      onSwipe: renderer.swipe,
+      onTap: renderer.tap
     });
     bridge.card.onRefresh(function () {
       if (!dead) loadCache().catch(function (error) {
@@ -1087,18 +1446,38 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         message(error.message || '读取配置失败');
       });
     });
+    // The host can either rebuild on wake or resume the existing runtime. Its
+    // native visibility notification covers the latter without a polling loop.
+    var doc = root.document;
+    function visibilityChanged() {
+      // The host can stop frames before delivering the hidden notification.
+      // Its visible notification is sufficient; do not require a preceding hide.
+      if (!doc.hidden && !dead) renderer.rerollScore();
+    }
+    if (doc && root.addEventListener) root.addEventListener('visibilitychange', visibilityChanged);
     function dispose() {
       dead = true;
       ++loadRevision;
+      if (doc && root.removeEventListener) root.removeEventListener('visibilitychange', visibilityChanged);
       if (clearMessage !== null) root.clearTimeout(clearMessage);
       detach();
       renderer.dispose();
     }
     root.__maiCardDispose = dispose;
-    // AOD recovery rebuilds the runtime and only latches the first frames; draw the
-    // last known profile synchronously before any bridge round trip.
-    var snapshot = bridge.card.readSnapshot();
-    if (snapshot && snapshot.profile) renderer.setProfile(snapshot.profile, snapshot.images || {});
+    // When AOD recovery rebuilds the runtime it only latches the first frames;
+    // draw the last known profile synchronously before any bridge round trip.
+    if (cachedProfile) renderer.setProfile(cachedProfile, cachedImages);
+    if (!snapshot || snapshot.page === undefined) {
+      var initialPageRevision = pageRevision;
+      bridge.storage.get('cardPage').then(function (value) {
+        if (dead || pageRevision !== initialPageRevision) return;
+        page = root.MaiProfile.normalizePage(value);
+        renderer.setPage(page, true);
+        saveSnapshot();
+      }).catch(function (error) {
+        message(error.message || '页码读取失败');
+      });
+    }
     loadCache().catch(function (error) {
       message(error.message || '读取资料失败');
     });

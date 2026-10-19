@@ -3,8 +3,22 @@
   'use strict';
   function start(canvas, bridge) {
     if (root.__maiCardDispose) root.__maiCardDispose();
-    var renderer = root.MaiRenderer.create(canvas, { assetBase: 'assets/' });
-    var dead = false, busy = false, loadRevision = 0, clearMessage = null;
+    var snapshot = bridge && bridge.card.readSnapshot();
+    var page = root.MaiProfile.normalizePage(snapshot && snapshot.page);
+    var cachedProfile = snapshot && snapshot.profile, cachedImages = snapshot && snapshot.images || {};
+    var dead = false, busy = false, loadRevision = 0, clearMessage = null, pageRevision = 0;
+    function saveSnapshot() {
+      if (!cachedProfile || dead) return;
+      var pending = bridge.card.saveSnapshot({ profile: cachedProfile, images: cachedImages, page: page });
+      if (pending && pending.catch) pending.catch(function (error) { message(error.message || '快照保存失败'); });
+    }
+    function pageChanged(value) {
+      page = value; pageRevision++;
+      // saveSnapshot updates the host's local snapshot synchronously, before sleep.
+      saveSnapshot();
+      bridge.storage.set('cardPage', page).catch(function (error) { message(error.message || '页码保存失败'); });
+    }
+    var renderer = root.MaiRenderer.create(canvas, { assetBase: 'assets/', page: page, onPageChange: pageChanged });
     if (!bridge) {
       renderer.setRefreshState({ message: '未连接卡片桥' });
       root.__maiCardDispose = renderer.dispose;
@@ -24,11 +38,11 @@
       var revision = ++loadRevision;
       var profile = await repository.getProfile();
       if (dead || revision !== loadRevision) return;
-      renderer.setProfile(profile, {});
       var images = await repository.getImages(profile);
       if (dead || revision !== loadRevision) return;
+      cachedProfile = profile; cachedImages = images;
       renderer.setProfile(profile, images);
-      bridge.card.saveSnapshot({ profile: profile, images: images });
+      saveSnapshot();
     }
     async function refresh() {
       if (dead || busy) return;
@@ -50,7 +64,9 @@
       size: renderer.size,
       canRefresh: function () { return !dead && !busy; },
       onPull: function (pull) { if (!dead) renderer.setRefreshState({ pull: pull }); },
-      onRefresh: refresh
+      onRefresh: refresh,
+      onSwipe: renderer.swipe,
+      onTap: renderer.tap
     });
     bridge.card.onRefresh(function () {
       if (!dead) loadCache().catch(function (error) { message(error.message || '读取资料失败'); });
@@ -59,16 +75,32 @@
       if (dead) return;
       loadCache().catch(function (error) { message(error.message || '读取配置失败'); });
     });
+    // The host can either rebuild on wake or resume the existing runtime. Its
+    // native visibility notification covers the latter without a polling loop.
+    var doc = root.document;
+    function visibilityChanged() {
+      // The host can stop frames before delivering the hidden notification.
+      // Its visible notification is sufficient; do not require a preceding hide.
+      if (!doc.hidden && !dead) renderer.rerollScore();
+    }
+    if (doc && root.addEventListener) root.addEventListener('visibilitychange', visibilityChanged);
     function dispose() {
       dead = true; ++loadRevision;
+      if (doc && root.removeEventListener) root.removeEventListener('visibilitychange', visibilityChanged);
       if (clearMessage !== null) root.clearTimeout(clearMessage);
       detach(); renderer.dispose();
     }
     root.__maiCardDispose = dispose;
-    // AOD recovery rebuilds the runtime and only latches the first frames; draw the
-    // last known profile synchronously before any bridge round trip.
-    var snapshot = bridge.card.readSnapshot();
-    if (snapshot && snapshot.profile) renderer.setProfile(snapshot.profile, snapshot.images || {});
+    // When AOD recovery rebuilds the runtime it only latches the first frames;
+    // draw the last known profile synchronously before any bridge round trip.
+    if (cachedProfile) renderer.setProfile(cachedProfile, cachedImages);
+    if (!snapshot || snapshot.page === undefined) {
+      var initialPageRevision = pageRevision;
+      bridge.storage.get('cardPage').then(function (value) {
+        if (dead || pageRevision !== initialPageRevision) return;
+        page = root.MaiProfile.normalizePage(value); renderer.setPage(page, true); saveSnapshot();
+      }).catch(function (error) { message(error.message || '页码读取失败'); });
+    }
     loadCache().catch(function (error) { message(error.message || '读取资料失败'); });
     return { dispose: dispose, refresh: refresh };
   }

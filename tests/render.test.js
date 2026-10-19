@@ -41,3 +41,86 @@ test('rating tier matches existing thresholds', () => {
   assert.equal(window.MaiRenderer.ratingTier(14500), 10);
   assert.equal(window.MaiRenderer.ratingTier(15000), 11);
 });
+
+
+function animatedRenderer(random) {
+  const frames = new Map(), texts = [], pictures = [];
+  let id = 0, time = 0, choices = 0;
+  const ctx = new Proxy({
+    measureText: text => ({ width: String(text).length * 15 }),
+    createLinearGradient: () => ({ addColorStop() {} }),
+    fillText(value, x, y) { texts.push({ value: String(value), x, y, font: this.font }); },
+    drawImage(image, ...bounds) { pictures.push({ source: image.src, bounds }); }
+  }, { get: (object, key) => key in object ? object[key] : () => {} });
+  const window = {
+    performance: { now: () => time },
+    requestAnimationFrame(fn) { frames.set(++id, fn); return id; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    Image: class {
+      constructor() { this.width = 720; this.height = 116; }
+      set src(value) { this.source = value; this.onload(); }
+      get src() { return this.source; }
+    }
+  };
+  const math = Object.create(Math);
+  math.random = () => { choices++; return typeof random === 'function' ? random() : random; };
+  vm.runInNewContext(readFileSync('src/shared/render.js', 'utf8'), { window, Math: math });
+  const changes = [];
+  const renderer = window.MaiRenderer.create({ width: 912, height: 596, getContext: () => ctx }, { onPageChange: p => changes.push(p) });
+  function step(ms = 0) {
+    time += ms; const pending = [...frames.values()]; frames.clear(); texts.length = pictures.length = 0;
+    pending.forEach(fn => fn(time));
+  }
+  return { renderer, step, frames, texts, pictures, changes, get choices() { return choices; } };
+}
+
+test('a wake reselects from the cached pool and publishes only through RAF', () => {
+  let random = 0;
+  const c = animatedRenderer(() => random);
+  const a = { song_id: 1, title: 'B35 song', level_index: 3, ds: 13, achievements: 100, dxScore: 1000, ra: 290 };
+  c.renderer.setProfile({ b35: [a], b15: [{ ...a, song_id: 2, title: 'B15 song' }] });
+  c.renderer.setPage(2, true); c.step();
+  assert.ok(c.texts.some(t => t.value === 'B35 song'));
+  random = .999;
+  c.renderer.rerollScore();
+  assert.equal(c.choices, 2);
+  assert.equal(c.renderer.getPage(), 2);
+  assert.ok(c.texts.some(t => t.value === 'B35 song'), '重抽不在 RAF 外绘制');
+  c.step();
+  assert.ok(c.texts.some(t => t.value === 'B15 song'));
+  assert.equal(c.frames.size, 0);
+  c.renderer.dispose();
+});
+
+test('one random B35/B15 selection per wake survives refreshes and page changes; animation stops when settled', () => {
+  const a = { song_id: 1, title: 'B35 song', level_index: 3, ds: 13, achievements: 100.1234, dxScore: 1000, ra: 290 };
+  const b = { ...a, song_id: 2, title: 'B15 song' };
+  const profile = { account: '123', name: '玩家', b35: [a], b15: [b] };
+  for (const [random, title] of [[0, a.title], [.999, b.title]]) {
+    const c = animatedRenderer(random);
+    c.renderer.setProfile(profile, { icon: 'avatar', plate: 'plate', frame: 'frame', covers: 'atlas', coverIds: [1, 2], coverSize: 80 });
+    c.renderer.setPage(2, true); c.step();
+    assert.ok(c.texts.some(t => t.value === title));
+    assert.equal(c.texts.find(t => t.value === '290').font, '900 48px sans-serif');
+    assert.equal(c.pictures.find(p => p.source === 'atlas').bounds[2], 80, '按实际压缩图集尺寸裁切曲绘');
+    const wallpaper = c.pictures.find(p => p.source === 'frame');
+    assert.equal(wallpaper.bounds[0] + wallpaper.bounds[2], 912, '保留上游 v1.0.5 的背景右对齐');
+    assert.equal(c.choices, 1);
+    c.renderer.setProfile(profile, { icon: 'avatar', plate: 'plate', frame: 'frame' });
+    c.renderer.setPage(1); c.step(340);
+    assert.equal(c.frames.size, 1);
+    c.step(680);
+    assert.equal(c.frames.size, 0);
+    assert.ok(c.pictures.some(p => p.source === 'avatar' && p.bounds.join() === '343,191,146,146'));
+    assert.ok(c.pictures.some(p => p.source === 'plate' && p.bounds[0] === 320 && p.bounds[1] === 44));
+    c.renderer.swipe(-140, false, false); c.step();
+    c.renderer.swipe(-140, true, true); c.step(680);
+    assert.equal(c.renderer.getPage(), 1, '取消横滑不保存新页码');
+    assert.deepEqual(c.changes, [1]);
+    c.renderer.setPage(2); c.step(680);
+    assert.ok(c.texts.some(t => t.value === title));
+    assert.equal(c.choices, 1);
+    assert.equal(c.frames.size, 0);
+    c.renderer.dispose();
+  }
+});

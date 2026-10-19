@@ -38,16 +38,18 @@
         try { canvas.releasePointerCapture(gesture.id); } catch (_) { /* Already released by host. */ }
       }
       spring(gesture.pull);
+      if (gesture.direction === 'horizontal' && options.onSwipe) options.onSwipe(gesture.dx, true, !allowRefresh);
+      if (allowRefresh && !gesture.direction && options.onTap) options.onTap(gesture.x, gesture.y);
       if (allowRefresh && gesture.direction === 'down' && gesture.pull >= 64 && options.canRefresh()) {
         options.onRefresh();
       }
     }
     function down(event) {
-      if (active || event.isPrimary === false || (event.button !== undefined && event.button !== 0) || !options.canRefresh()) return;
+      if (active || event.isPrimary === false || (event.button !== undefined && event.button !== 0) || (!options.canRefresh() && !options.onSwipe)) return;
       var p = point(event);
       if (!inside(p)) return;
       stopRebound(); options.onPull(0);
-      active = { id: event.pointerId, x: p.x, y: p.y, pull: 0, direction: '', captured: false };
+      active = { id: event.pointerId, x: p.x, y: p.y, pull: 0, dx: 0, direction: '', captured: false };
       if (canvas.setPointerCapture) {
         try { canvas.setPointerCapture(event.pointerId); active.captured = true; } catch (_) { /* Optional host API. */ }
       }
@@ -57,7 +59,14 @@
       var p = point(event), dx = p.x - active.x, dy = p.y - active.y;
       if (!active.captured && !inside(p)) { finish(false); return; }
       if (!active.direction && Math.max(Math.abs(dx), Math.abs(dy)) > 12) {
-        active.direction = dy > 0 && Math.abs(dy) > Math.abs(dx) ? 'down' : 'ignore';
+        active.direction = Math.abs(dx) > Math.abs(dy) && options.onSwipe ? 'horizontal' :
+          (dy > 0 && Math.abs(dy) > Math.abs(dx) && options.canRefresh() ? 'down' : 'ignore');
+      }
+      active.dx = dx;
+      if (active.direction === 'horizontal') {
+        options.onSwipe(dx, false, false);
+        if (event.preventDefault) event.preventDefault();
+        return;
       }
       if (active.direction !== 'down') return;
       active.pull = Math.max(0, Math.min(96, dy * 0.5));

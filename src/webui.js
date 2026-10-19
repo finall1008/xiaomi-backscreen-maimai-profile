@@ -130,8 +130,8 @@
     if (dom.factTitle) dom.factTitle.textContent = text(profile.title, '—');
     if (dom.factPublic) dom.factPublic.textContent = formatTime(profile.publicUpdatedAt);
     if (dom.factFull) dom.factFull.textContent = formatTime(profile.fullUpdatedAt);
-    // 只有拿到过完整资料（或素材准备失败后）才有动态素材需要重试。
-    if (dom.retryAssets) dom.retryAssets.hidden = !(profile.fullUpdatedAt > 0);
+    // 公开成绩也有曲绘和玻璃纹理，可单独重试，不重复付费查询。
+    if (dom.retryAssets) dom.retryAssets.hidden = !(profile.fullUpdatedAt > 0 || profile.publicUpdatedAt > 0);
   }
 
   function fillSettingsForm(settings) {
@@ -150,7 +150,12 @@
       return null;
     }
     try {
-      return rendererFactory.create(dom.canvas, { assetBase: 'assets/' });
+      var renderer = rendererFactory.create(dom.canvas, { assetBase: 'assets/' });
+      window.MaiPullRefresh.attach(dom.canvas, {
+        size: renderer.size, canRefresh: function () { return false; }, onPull: function () {},
+        onSwipe: renderer.swipe, onTap: renderer.tap
+      });
+      return renderer;
     } catch (error) {
       showError('预览加载失败');
       return null;
@@ -192,12 +197,22 @@
     });
   }
 
+  async function prepareAssets(profile) {
+    var result = await state.repository.prepareImages(profile, processImage);
+    var warnings = await window.MaiPrepareDisplay.prepare(profile, result.images, bridge, window.MaiWebRequest);
+    result.warnings = result.warnings.concat(warnings);
+    result.images = await state.repository.getImages(profile);
+    return result;
+  }
+
   /* ---------- 与卡片联动 ---------- */
 
   /** 数据已经写入，通知失败只是提示卡片下次自己读取。 */
   async function notifyCard() {
     if (!bridge || !bridge.card || typeof bridge.card.requestRefresh !== 'function') return false;
     try {
+      var page = api.normalizePage(await bridge.storage.get('cardPage'));
+      await bridge.card.saveSnapshot({ profile: state.profile, images: state.images, page: page });
       await bridge.card.requestRefresh();
       return true;
     } catch (error) {
@@ -263,7 +278,10 @@
 
   async function refreshPublic() {
     var ok = await runAction('正在读取公开资料…', async function () {
-      await state.repository.refreshPublic();
+      var profile = await state.repository.refreshPublic();
+      setStatus('正在准备曲绘与玻璃纹理…');
+      var prepared = await prepareAssets(profile);
+      if (prepared.warnings.length) showNotice('素材加载失败：' + prepared.warnings.join('；'));
       await afterProfileChanged('公开资料已刷新');
       await saveAndNotifySaved('公开资料已刷新', '公开资料已刷新，背屏通知失败');
     });
@@ -276,7 +294,7 @@
       state.profile = profile;
       renderFacts();
       // 付费结果已经保存；素材失败只提示，不会再次发起付费查询。
-      var prepared = await state.repository.prepareImages(profile, processImage);
+      var prepared = await prepareAssets(profile);
       state.images = prepared.images;
       renderPreview();
       if (prepared.warnings.length) {
@@ -305,7 +323,7 @@
   async function retryAssets() {
     if (!state.repository || !state.profile) return false;
     return runAction('正在重试图片素材…', async function () {
-      var prepared = await state.repository.prepareImages(state.profile, processImage);
+      var prepared = await prepareAssets(state.profile);
       state.images = prepared.images;
       renderPreview();
       if (prepared.warnings.length) {

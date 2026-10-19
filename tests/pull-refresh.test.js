@@ -64,3 +64,20 @@ test('pointer cancellation and second finger do not execute a pending pull', () 
   assert.equal(Object.keys(g.handlers).length, 0);
   assert.equal(g.frames.size, 0);
 });
+
+
+test('horizontal swipes remain available while refreshing and cancellation never commits navigation', () => {
+  const handlers = {}, swipes = [];
+  const window = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
+  vm.runInNewContext(readFileSync('src/shared/pull-refresh.js', 'utf8'), { window });
+  const dispose = window.MaiPullRefresh.attach({ addEventListener: (name, fn) => { handlers[name] = fn; }, removeEventListener() {} }, {
+    canRefresh: () => false, onPull() {}, onRefresh() { assert.fail('横滑不得刷新'); },
+    onSwipe: (...args) => swipes.push(args)
+  });
+  const e = x => ({ pointerId: 1, clientX: x, clientY: 200 });
+  handlers.pointerdown(e(700)); handlers.pointermove(e(500)); handlers.pointercancel(e(500));
+  assert.deepEqual(swipes.at(-1), [-200, true, true]);
+  handlers.pointerdown(e(700)); handlers.pointermove(e(500)); handlers.pointerup(e(500));
+  assert.deepEqual(swipes.at(-1), [-200, true, false]);
+  dispose();
+});

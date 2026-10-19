@@ -100,9 +100,26 @@
       classRank: 0,
       publicUpdatedAt: 0,
       fullUpdatedAt: 0,
-      account: ''
+      account: '',
+      b35: [],
+      b15: []
     };
   }
+
+  // The public GET /api/player/{qq} returns top-level b35 and b15 arrays.
+  function normalizeScores(value, limit) {
+    if (!Array.isArray(value)) return [];
+    return value.slice(0, limit).filter(function (s) {
+      return s && Number(s.song_id) > 0 && Number(s.level_index) >= 0 && Number(s.level_index) <= 4;
+    }).map(function (s) {
+      return { song_id: toInt(s.song_id, 0), title: toText(s.title, ''), type: toText(s.type, 'DX'),
+        level_index: toInt(s.level_index, 0), level: toText(s.level, ''), ds: Number(s.ds) || 0,
+        achievements: Number(s.achievements) || 0, dxScore: toInt(s.dxScore, 0), ra: toInt(s.ra, 0),
+        rate: toText(s.rate, ''), fc: toText(s.fc, ''), fs: toText(s.fs, '') };
+    });
+  }
+
+  function normalizePage(value) { return value === 1 || value === 2 ? value : 0; }
 
   function normalizeProfile(value) {
     var raw = value && typeof value === 'object' ? value : {};
@@ -121,6 +138,8 @@
     profile.publicUpdatedAt = toInt(raw.publicUpdatedAt, 0);
     profile.fullUpdatedAt = toInt(raw.fullUpdatedAt, 0);
     profile.account = toText(raw.account, '');
+    profile.b35 = normalizeScores(raw.b35, 35);
+    profile.b15 = normalizeScores(raw.b15, 15);
     return profile;
   }
 
@@ -154,7 +173,7 @@
     return raw;
   }
 
-  /** 公开接口只覆盖昵称、Rating、游玩次数和公开更新时间，装饰字段全部保留。 */
+  /** 合并公开摘要；成绩数组由 refreshPublic 单独归一化，装饰字段全部保留。 */
   function mergePublicProfile(previous, name, rating, playCount, updatedAt) {
     var merged = normalizeProfile(previous);
     merged.name = toText(name, merged.name);
@@ -341,6 +360,8 @@
         now()
       );
       next.account = qq;
+      if (Array.isArray(data.b35)) next.b35 = normalizeScores(data.b35, 35);
+      if (Array.isArray(data.b15)) next.b15 = normalizeScores(data.b15, 15);
       await ensureAccount(qq);
       await writeProfile(next);
       return next;
@@ -445,6 +466,20 @@
         var text = await readCachedImage(cachePath(kind, id));
         if (text) images[kind] = text;
       }
+      // Read large files sequentially: the bridge batches responses with a size limit.
+      var glassProfile = await readCachedImage(cachePath('glass-profile-v2', current.frameId));
+      var glassScore = await readCachedImage(cachePath('glass-score-v2', current.frameId));
+      if (glassProfile) images.glassProfile = glassProfile;
+      if (glassScore) images.glassScore = glassScore;
+      if (current.b35.length || current.b15.length) {
+        try {
+          var display = JSON.parse(await bridge.files.readText('cache/display-' + current.account + '.json'));
+          images.covers = display.covers;
+          images.coverIds = display.coverIds;
+          images.coverSize = display.coverSize;
+          images.songInfo = display.songInfo;
+        } catch (_) { /* Not yet prepared in the main-screen settings page. */ }
+      }
       return images;
     }
 
@@ -525,6 +560,7 @@
     emptyProfile: emptyProfile,
     normalizeProfile: normalizeProfile,
     normalizeSettings: normalizeSettings,
+    normalizePage: normalizePage,
     mergePublicProfile: mergePublicProfile,
     parseOfficialQr: parseOfficialQr,
     imageUrl: imageUrl,

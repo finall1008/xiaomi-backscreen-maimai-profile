@@ -6,5 +6,6 @@ async function refresh() {
   await repository.refreshPublic();
   var profile = await repository.getProfile();
   var images = await repository.getImages(profile);
-  await globalThis.bridge.card.saveSnapshot({ profile: profile, images: images });
+  var page = globalThis.MaiProfile.normalizePage(await globalThis.bridge.storage.get('cardPage'));
+  await globalThis.bridge.card.saveSnapshot({ profile: profile, images: images, page: page });
 }
