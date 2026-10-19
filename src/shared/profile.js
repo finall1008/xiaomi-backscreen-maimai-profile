@@ -31,6 +31,9 @@
   var MAX_CACHE_BYTES = 512 * 1024;
 
   var IMAGE_KINDS = ['icon', 'plate', 'frame', 'course', 'class'];
+  var SNAPSHOT_IMAGE_KINDS = ['icon', 'plate', 'frame'];
+  /** 与首帧一起同步送达的缓存字段：玻璃纹理与曲绘图集。 */
+  var SNAPSHOT_IMAGE_EXTRAS = ['glassProfile', 'glassScore', 'covers', 'coverIds', 'coverSize', 'songInfo'];
   /** 资料字段 -> 图片缓存键。 */
   var IMAGE_ID_FIELDS = {
     icon: 'iconId',
@@ -42,7 +45,7 @@
   /** 沿用旧 App 的显示尺寸与格式策略：背景 WebP，透明素材 PNG，不放大原图。 */
   var IMAGE_SPECS = {
     icon: { maxWidth: 146, maxHeight: 146, lossy: false, mime: 'image/png' },
-    plate: { maxWidth: 568, maxHeight: 92, lossy: false, mime: 'image/png' },
+    plate: { maxWidth: 568, maxHeight: 92, lossy: true, mime: 'image/png' },
     frame: { maxWidth: 1424, maxHeight: 596, lossy: true, mime: 'image/png' },
     course: { maxWidth: 112, maxHeight: 45, lossy: false, mime: 'image/webp' },
     class: { maxWidth: 92, maxHeight: 55, lossy: false, mime: 'image/webp' }
@@ -56,6 +59,18 @@
 
   function cachePath(kind, id) {
     return IMAGE_CACHE_DIR + '/' + kind + '-' + id + '.txt';
+  }
+
+  /** AOD 首帧只保留头像、姓名框和背景；曲绘仍按当前歌曲异步读取。 */
+  function snapshotImages(images) {
+    var selected = {};
+    SNAPSHOT_IMAGE_KINDS.forEach(function (kind) {
+      if (images && images[kind]) selected[kind] = images[kind];
+    });
+    SNAPSHOT_IMAGE_EXTRAS.forEach(function (key) {
+      if (images && images[key] !== undefined) selected[key] = images[key];
+    });
+    return selected;
   }
 
   function now() {
@@ -456,16 +471,22 @@
     }
 
     /** 读取当前资料对应的图片缓存；只返回可用项。缓存路径按 kind+id，不会跨 id 冒用。 */
-    async function getImages(profile) {
+    async function readProfileImages(profile, kinds) {
       var current = normalizeProfile(profile);
       var images = {};
-      for (var i = 0; i < IMAGE_KINDS.length; i++) {
-        var kind = IMAGE_KINDS[i];
+      for (var i = 0; i < kinds.length; i++) {
+        var kind = kinds[i];
         var id = current[IMAGE_ID_FIELDS[kind]];
         if (!id || id <= 0) continue;
         var text = await readCachedImage(cachePath(kind, id));
         if (text) images[kind] = text;
       }
+      return images;
+    }
+
+    async function getImages(profile) {
+      var current = normalizeProfile(profile);
+      var images = await readProfileImages(current, IMAGE_KINDS);
       // Read large files sequentially: the bridge batches responses with a size limit.
       var glassProfile = await readCachedImage(cachePath('glass-profile-v2', current.frameId));
       var glassScore = await readCachedImage(cachePath('glass-score-v2', current.frameId));
@@ -499,9 +520,25 @@
         var spec = IMAGE_SPECS[kind];
         var path = cachePath(kind, id);
         var cached = await readCachedImage(path);
-        if (cached) {
+        if (cached && (!spec.lossy || cached.indexOf('data:image/webp') === 0)) {
           images[kind] = cached;
           continue;
+        }
+        // 编码策略调整后（如 plate 由 PNG 改为 WebP），旧缓存就地转码，不为此重新下载。
+        if (cached && typeof imageProcessor === 'function') {
+          try {
+            var converted = await imageProcessor(cached, {
+              kind: kind,
+              maxWidth: spec.maxWidth,
+              maxHeight: spec.maxHeight,
+              lossy: spec.lossy
+            });
+            if (typeof converted === 'string' && converted.indexOf('data:') === 0 && converted.length <= MAX_CACHE_BYTES) {
+              await bridge.files.writeText(path, converted);
+              images[kind] = converted;
+              continue;
+            }
+          } catch (_) { /* 转码失败则按缺缓存处理，走下载。 */ }
         }
         if (typeof imageProcessor !== 'function') {
           warnings.push(kind + '：缺少图片处理器');
@@ -551,6 +588,8 @@
       refreshFull: refreshFull,
       checkIn: checkIn,
       getImages: getImages,
+      getSnapshotImages: function (profile) { return readProfileImages(profile, SNAPSHOT_IMAGE_KINDS); },
+      getCover: function (songId) { return readCachedImage(cachePath('cover', songId)); },
       prepareImages: prepareImages
     };
   }
@@ -561,6 +600,7 @@
     normalizeProfile: normalizeProfile,
     normalizeSettings: normalizeSettings,
     normalizePage: normalizePage,
+    snapshotImages: snapshotImages,
     mergePublicProfile: mergePublicProfile,
     parseOfficialQr: parseOfficialQr,
     imageUrl: imageUrl,

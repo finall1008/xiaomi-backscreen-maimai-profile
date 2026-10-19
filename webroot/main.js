@@ -33,6 +33,9 @@
   var MAX_CACHE_BYTES = 512 * 1024;
 
   var IMAGE_KINDS = ['icon', 'plate', 'frame', 'course', 'class'];
+  var SNAPSHOT_IMAGE_KINDS = ['icon', 'plate', 'frame'];
+  /** 与首帧一起同步送达的缓存字段：玻璃纹理与曲绘图集。 */
+  var SNAPSHOT_IMAGE_EXTRAS = ['glassProfile', 'glassScore', 'covers', 'coverIds', 'coverSize', 'songInfo'];
   /** 资料字段 -> 图片缓存键。 */
   var IMAGE_ID_FIELDS = {
     icon: 'iconId',
@@ -44,7 +47,7 @@
   /** 沿用旧 App 的显示尺寸与格式策略：背景 WebP，透明素材 PNG，不放大原图。 */
   var IMAGE_SPECS = {
     icon: { maxWidth: 146, maxHeight: 146, lossy: false, mime: 'image/png' },
-    plate: { maxWidth: 568, maxHeight: 92, lossy: false, mime: 'image/png' },
+    plate: { maxWidth: 568, maxHeight: 92, lossy: true, mime: 'image/png' },
     frame: { maxWidth: 1424, maxHeight: 596, lossy: true, mime: 'image/png' },
     course: { maxWidth: 112, maxHeight: 45, lossy: false, mime: 'image/webp' },
     class: { maxWidth: 92, maxHeight: 55, lossy: false, mime: 'image/webp' }
@@ -58,6 +61,18 @@
 
   function cachePath(kind, id) {
     return IMAGE_CACHE_DIR + '/' + kind + '-' + id + '.txt';
+  }
+
+  /** AOD 首帧只保留头像、姓名框和背景；曲绘仍按当前歌曲异步读取。 */
+  function snapshotImages(images) {
+    var selected = {};
+    SNAPSHOT_IMAGE_KINDS.forEach(function (kind) {
+      if (images && images[kind]) selected[kind] = images[kind];
+    });
+    SNAPSHOT_IMAGE_EXTRAS.forEach(function (key) {
+      if (images && images[key] !== undefined) selected[key] = images[key];
+    });
+    return selected;
   }
 
   function now() {
@@ -458,16 +473,22 @@
     }
 
     /** 读取当前资料对应的图片缓存；只返回可用项。缓存路径按 kind+id，不会跨 id 冒用。 */
-    async function getImages(profile) {
+    async function readProfileImages(profile, kinds) {
       var current = normalizeProfile(profile);
       var images = {};
-      for (var i = 0; i < IMAGE_KINDS.length; i++) {
-        var kind = IMAGE_KINDS[i];
+      for (var i = 0; i < kinds.length; i++) {
+        var kind = kinds[i];
         var id = current[IMAGE_ID_FIELDS[kind]];
         if (!id || id <= 0) continue;
         var text = await readCachedImage(cachePath(kind, id));
         if (text) images[kind] = text;
       }
+      return images;
+    }
+
+    async function getImages(profile) {
+      var current = normalizeProfile(profile);
+      var images = await readProfileImages(current, IMAGE_KINDS);
       // Read large files sequentially: the bridge batches responses with a size limit.
       var glassProfile = await readCachedImage(cachePath('glass-profile-v2', current.frameId));
       var glassScore = await readCachedImage(cachePath('glass-score-v2', current.frameId));
@@ -501,9 +522,25 @@
         var spec = IMAGE_SPECS[kind];
         var path = cachePath(kind, id);
         var cached = await readCachedImage(path);
-        if (cached) {
+        if (cached && (!spec.lossy || cached.indexOf('data:image/webp') === 0)) {
           images[kind] = cached;
           continue;
+        }
+        // 编码策略调整后（如 plate 由 PNG 改为 WebP），旧缓存就地转码，不为此重新下载。
+        if (cached && typeof imageProcessor === 'function') {
+          try {
+            var converted = await imageProcessor(cached, {
+              kind: kind,
+              maxWidth: spec.maxWidth,
+              maxHeight: spec.maxHeight,
+              lossy: spec.lossy
+            });
+            if (typeof converted === 'string' && converted.indexOf('data:') === 0 && converted.length <= MAX_CACHE_BYTES) {
+              await bridge.files.writeText(path, converted);
+              images[kind] = converted;
+              continue;
+            }
+          } catch (_) { /* 转码失败则按缺缓存处理，走下载。 */ }
         }
         if (typeof imageProcessor !== 'function') {
           warnings.push(kind + '：缺少图片处理器');
@@ -553,6 +590,8 @@
       refreshFull: refreshFull,
       checkIn: checkIn,
       getImages: getImages,
+      getSnapshotImages: function (profile) { return readProfileImages(profile, SNAPSHOT_IMAGE_KINDS); },
+      getCover: function (songId) { return readCachedImage(cachePath('cover', songId)); },
       prepareImages: prepareImages
     };
   }
@@ -563,6 +602,7 @@
     normalizeProfile: normalizeProfile,
     normalizeSettings: normalizeSettings,
     normalizePage: normalizePage,
+    snapshotImages: snapshotImages,
     mergePublicProfile: mergePublicProfile,
     parseOfficialQr: parseOfficialQr,
     imageUrl: imageUrl,
@@ -619,6 +659,7 @@
     var profile = {}, dynamic = {}, images = {}, sources = {}, pending = {}, dead = false, frame = null;
     var page = options.page === 1 || options.page === 2 ? options.page : 0;
     var state = pageState(page), animation = null, drag = null, selected = null, selectedAccount = null;
+    var coverSong = null, coverRequest = 0, coverPending = false;
     var refresh = { pull: 0, busy: false, message: '' };
     var reduced = root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches;
     function clock() { return root.performance && root.performance.now ? root.performance.now() : Date.now(); }
@@ -639,6 +680,24 @@
       };
       item.onerror = function () { if (!dead && pending[key] === item) { delete pending[key]; requestDraw(); } };
       item.src = source;
+    }
+    function loadScoreCover() {
+      var id = selected && selected.song_id;
+      // 图集已随快照送达时不需要再单独读这张曲绘。
+      if (id && images.covers && (dynamic.coverIds || []).indexOf(id) >= 0) return;
+      if (id === coverSong && (sources.cover || coverPending)) return;
+      if (id !== coverSong) image('cover', '');
+      coverSong = id;
+      var revision = ++coverRequest;
+      coverPending = false;
+      if (!id || !options.loadCover) return;
+      coverPending = true;
+      options.loadCover(id).then(function (source) {
+        if (dead || revision !== coverRequest) return;
+        coverPending = false; image('cover', source || ''); requestDraw();
+      }, function () {
+        if (!dead && revision === coverRequest) coverPending = false;
+      });
     }
     function round(x, y, w, h, r) {
       ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -725,6 +784,7 @@
       ctx.save(); round(340, 174, 156, 156, 10); ctx.clip();
       var cell = dynamic.coverSize || 96;
       if (cover >= 0 && images.covers) ctx.drawImage(images.covers, (cover % 10) * cell, Math.floor(cover / 10) * cell, cell, cell, 340, 174, 156, 156);
+      else paint('cover', 340, 174, 156, 156);
       ctx.restore();
       text(s.title, 34, 518, 193, 350, '#252331', 800);
       text(info.artist || '', 19, 519, 235, 347, '#5f576c', 550);
@@ -812,6 +872,7 @@
       var pool = (profile.b35 || []).concat(profile.b15 || []);
       var current = selected && selectedAccount === profile.account && pool.filter(function (s) { return s.song_id === selected.song_id && s.level_index === selected.level_index; })[0];
       selected = current || (pool.length ? pool[Math.floor(Math.random() * pool.length)] : null); selectedAccount = profile.account;
+      loadScoreCover();
       var grade = selected && selected.rate, fc = selected && selected.fc, fs = selected && selected.fs;
       image('grade', grades.indexOf(grade) >= 0 ? assetBase + 'music_icon_' + grade + '.png' : '');
       image('fc', ['fc', 'fcp', 'ap', 'app'].indexOf(fc) >= 0 ? assetBase + 'music_icon_' + fc + '.png' : '');
@@ -982,8 +1043,9 @@
   async function read(bridge, path) {
     try { return await bridge.files.readText(path); } catch (_) { return ''; }
   }
-  async function prepare(profile, images, bridge, request) {
+  async function prepare(profile, images, bridge, request, progress) {
     var warnings = [], api = root.MaiProfile;
+    if (progress) progress('正在准备玻璃纹理…');
     // Exact prototype geometry; no filter/getImageData/offscreen Canvas on the rear host.
     var cards = [
       { key: 'glassProfile', kind: 'glass-profile-v2', y: 169, width: 568, height: 190, radius: 17 },
@@ -1013,6 +1075,7 @@
     var records = profile.b35.concat(profile.b15), ids = [];
     records.forEach(function (s) { if (ids.indexOf(s.song_id) < 0) ids.push(s.song_id); });
     if (!ids.length) return warnings;
+    if (progress) progress('正在准备歌曲信息…');
     var info = {};
     try { info = JSON.parse(await read(bridge, 'cache/song-info.json')) || {}; } catch (_) { /* First preparation. */ }
     if (ids.some(function (id) { return !info[id]; })) {
@@ -1032,11 +1095,13 @@
     var selectedInfo = {};
     ids.forEach(function (id) { if (info[id]) selectedInfo[id] = info[id]; });
     await bridge.files.writeText('cache/song-info.json', JSON.stringify(selectedInfo));
-    // One compact atlas makes every random choice available on the first wake frame.
-    // A separate decoded Image per song would inflate both snapshot and runtime memory.
-    var atlas = surface(960, Math.ceil(ids.length / 10) * 96), atlasCtx = atlas.getContext('2d');
+    // 图集随首帧快照同步送达，AOD 恢复时无需再跨桥读取曲绘。
+    var columns = 10, atlasCell = 96;
+    var atlas = surface(atlasCell * columns, Math.ceil(ids.length / columns) * atlasCell);
+    var atlasCtx = atlas.getContext('2d');
     var readyIds = ids.map(function () { return 0; });
     for (var j = 0; j < ids.length; j++) {
+      if (progress) progress('正在准备曲绘 ' + (j + 1) + '/' + ids.length + '…');
       var id = ids[j], coverPath = api.cachePath('cover', id);
       try {
         var data = await read(bridge, coverPath), image;
@@ -1049,32 +1114,34 @@
           await bridge.files.writeText(coverPath, data);
         }
         image = await decode(data);
-        atlasCtx.drawImage(image, (j % 10) * 96, Math.floor(j / 10) * 96, 96, 96);
+        atlasCtx.drawImage(image, (j % columns) * atlasCell, Math.floor(j / columns) * atlasCell, atlasCell, atlasCell);
         readyIds[j] = id;
       } catch (error) { warnings.push('曲绘 ' + id + '：' + error.message); }
     }
-    var display = { covers: '', coverSize: 96, coverIds: readyIds, songInfo: selectedInfo }, encoded;
+    // 同步图片与图集必须一起放进首帧快照：放不下就逐级缩小图集，最后才省略曲绘。
+    var display = { covers: '', coverSize: atlasCell, coverIds: readyIds, songInfo: selectedInfo }, encoded = '';
     var baseImages = Object.assign({}, images);
     delete baseImages.covers; delete baseImages.coverIds; delete baseImages.songInfo; delete baseImages.coverSize;
-    // Respect both the file-response budget and the complete 512K wake snapshot.
-    // Leave room for the two glass textures prepared above and snapshot metadata.
-    var budget = Math.min(180000, 512 * 1024 - JSON.stringify({ profile: profile, images: baseImages }).length - 24000);
-    var qualities = [.7, .55, .4, .25];
-    for (var cell = 96; cell >= 64; cell -= 16) {
-      var packed = atlas;
-      if (cell !== 96) {
-        packed = surface(cell * 10, Math.ceil(ids.length / 10) * cell);
-        packed.getContext('2d').drawImage(atlas, 0, 0, packed.width, packed.height);
+    var budget = 512 * 1024 - JSON.stringify({ profile: profile, images: baseImages }).length - 24000;
+    var cells = [96, 80, 64], qualities = [.75, .6, .5, .4];
+    for (var c = 0; c < cells.length && !encoded; c++) {
+      var cell = cells[c], packedAtlas = atlas;
+      if (cell !== atlasCell) {
+        packedAtlas = surface(cell * columns, Math.ceil(ids.length / columns) * cell);
+        packedAtlas.getContext('2d').drawImage(atlas, 0, 0, packedAtlas.width, packedAtlas.height);
       }
       display.coverSize = cell;
       for (var q = 0; q < qualities.length; q++) {
-        display.covers = packed.toDataURL('image/webp', qualities[q]);
-        encoded = JSON.stringify(display);
-        if (encoded.length <= budget) break;
+        display.covers = packedAtlas.toDataURL('image/webp', qualities[q]);
+        var text = JSON.stringify(display);
+        if (text.length <= budget) { encoded = text; break; }
       }
-      if (encoded.length <= budget) break;
     }
-    if (encoded.length > budget) throw new Error('曲绘图集超过背屏读取上限');
+    if (!encoded) {
+      display = { covers: '', coverSize: atlasCell, coverIds: [], songInfo: selectedInfo };
+      encoded = JSON.stringify(display);
+      warnings.push('曲绘放不下首帧快照，已暂时省略');
+    }
     await bridge.files.writeText('cache/display-' + profile.account + '.json', encoded);
     return warnings;
   }
@@ -1277,7 +1344,8 @@
       return null;
     }
     try {
-      var renderer = rendererFactory.create(dom.canvas, { assetBase: 'assets/' });
+      var renderer = rendererFactory.create(dom.canvas, { assetBase: 'assets/',
+        loadCover: function (id) { return state.repository.getCover(id); } });
       window.MaiPullRefresh.attach(dom.canvas, {
         size: renderer.size, canRefresh: function () { return false; }, onPull: function () {},
         onSwipe: renderer.swipe, onTap: renderer.tap
@@ -1326,7 +1394,7 @@
 
   async function prepareAssets(profile) {
     var result = await state.repository.prepareImages(profile, processImage);
-    var warnings = await window.MaiPrepareDisplay.prepare(profile, result.images, bridge, window.MaiWebRequest);
+    var warnings = await window.MaiPrepareDisplay.prepare(profile, result.images, bridge, window.MaiWebRequest, setStatus);
     result.warnings = result.warnings.concat(warnings);
     result.images = await state.repository.getImages(profile);
     return result;
@@ -1339,7 +1407,7 @@
     if (!bridge || !bridge.card || typeof bridge.card.requestRefresh !== 'function') return false;
     try {
       var page = api.normalizePage(await bridge.storage.get('cardPage'));
-      await bridge.card.saveSnapshot({ profile: state.profile, images: state.images, page: page });
+      await bridge.card.saveSnapshot({ profile: state.profile, images: api.snapshotImages(state.images), page: page });
       await bridge.card.requestRefresh();
       return true;
     } catch (error) {
@@ -1406,6 +1474,8 @@
   async function refreshPublic() {
     var ok = await runAction('正在读取公开资料…', async function () {
       var profile = await state.repository.refreshPublic();
+      await afterProfileChanged('公开资料已刷新');
+      await notifyCard();
       setStatus('正在准备曲绘与玻璃纹理…');
       var prepared = await prepareAssets(profile);
       if (prepared.warnings.length) showNotice('素材加载失败：' + prepared.warnings.join('；'));
@@ -1418,8 +1488,8 @@
   async function refreshFull(qr) {
     return runAction('正在查询完整资料…', async function () {
       var profile = await state.repository.refreshFull(qr);
-      state.profile = profile;
-      renderFacts();
+      await afterProfileChanged('完整资料已保存，正在准备素材…');
+      await notifyCard();
       // 付费结果已经保存；素材失败只提示，不会再次发起付费查询。
       var prepared = await prepareAssets(profile);
       state.images = prepared.images;
@@ -1450,6 +1520,8 @@
   async function retryAssets() {
     if (!state.repository || !state.profile) return false;
     return runAction('正在重试图片素材…', async function () {
+      await afterProfileChanged('正在读取素材缓存…');
+      await notifyCard();
       var prepared = await prepareAssets(state.profile);
       state.images = prepared.images;
       renderPreview();

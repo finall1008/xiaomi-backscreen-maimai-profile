@@ -12,7 +12,7 @@ function card({ snapshot = null } = {}) {
   const storage = {};
   const repository = {
     async getProfile() { reads++; return { name: '缓存玩家', publicUpdatedAt: 0 }; },
-    async getImages() { return {}; },
+    async getImages() { return { icon: 'cached-icon', plate: 'cached-plate', frame: 'cached-frame', covers: 'cached-atlas' }; },
     refreshPublic() { requests++; return new Promise(resolve => { finish = resolve; }); }
   };
   const document = { hidden: false };
@@ -20,7 +20,7 @@ function card({ snapshot = null } = {}) {
     document,
     addEventListener(type, fn) { listeners[type] = fn; },
     removeEventListener(type, fn) { if (listeners[type] === fn) delete listeners[type]; },
-    MaiProfile: { createRepository: () => repository, normalizePage: require('../src/shared/profile.js').normalizePage },
+    MaiProfile: { createRepository: () => repository, normalizePage: require('../src/shared/profile.js').normalizePage, snapshotImages: require('../src/shared/profile.js').snapshotImages },
     MaiRenderer: { create: (canvas, options) => {
       renderOptions = options; page = options.page;
       return { setPage(value) { page = value; }, rerollScore() { rerolls++; }, swipe() {}, tap() {},
@@ -94,11 +94,16 @@ test('manual pull refreshes public data and blocks duplicate in-flight requests'
 });
 
 test('startup draws the saved snapshot synchronously and saves the loaded profile', async () => {
-  const c = card({ snapshot: { profile: { name: '快照玩家' }, images: { icon: 'data:image/png;base64,AA' } } });
+  const c = card({ snapshot: { profile: { name: '快照玩家' }, images: { icon: 'data:image/png;base64,AA', plate: 'saved-plate', frame: 'saved-frame', covers: 'old-atlas' } } });
   assert.equal(c.drawn[0].profile.name, '快照玩家');
   assert.equal(c.drawn[0].images.icon, 'data:image/png;base64,AA');
+  assert.equal(c.drawn[0].images.plate, 'saved-plate');
+  assert.equal(c.drawn[0].images.frame, 'saved-frame');
+  assert.equal(c.drawn[0].images.covers, 'old-atlas', '图集随快照进入首帧');
   await settle();
   assert.equal(c.saved.profile.name, '缓存玩家');
+  assert.deepEqual(Object.keys(c.saved.images).sort(), ['covers', 'frame', 'icon', 'plate']);
+  assert.equal(c.saved.images.frame, 'cached-frame');
   c.instance.dispose();
 });
 

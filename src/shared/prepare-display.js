@@ -48,8 +48,9 @@
   async function read(bridge, path) {
     try { return await bridge.files.readText(path); } catch (_) { return ''; }
   }
-  async function prepare(profile, images, bridge, request) {
+  async function prepare(profile, images, bridge, request, progress) {
     var warnings = [], api = root.MaiProfile;
+    if (progress) progress('正在准备玻璃纹理…');
     // Exact prototype geometry; no filter/getImageData/offscreen Canvas on the rear host.
     var cards = [
       { key: 'glassProfile', kind: 'glass-profile-v2', y: 169, width: 568, height: 190, radius: 17 },
@@ -79,6 +80,7 @@
     var records = profile.b35.concat(profile.b15), ids = [];
     records.forEach(function (s) { if (ids.indexOf(s.song_id) < 0) ids.push(s.song_id); });
     if (!ids.length) return warnings;
+    if (progress) progress('正在准备歌曲信息…');
     var info = {};
     try { info = JSON.parse(await read(bridge, 'cache/song-info.json')) || {}; } catch (_) { /* First preparation. */ }
     if (ids.some(function (id) { return !info[id]; })) {
@@ -98,11 +100,13 @@
     var selectedInfo = {};
     ids.forEach(function (id) { if (info[id]) selectedInfo[id] = info[id]; });
     await bridge.files.writeText('cache/song-info.json', JSON.stringify(selectedInfo));
-    // One compact atlas makes every random choice available on the first wake frame.
-    // A separate decoded Image per song would inflate both snapshot and runtime memory.
-    var atlas = surface(960, Math.ceil(ids.length / 10) * 96), atlasCtx = atlas.getContext('2d');
+    // 图集随首帧快照同步送达，AOD 恢复时无需再跨桥读取曲绘。
+    var columns = 10, atlasCell = 96;
+    var atlas = surface(atlasCell * columns, Math.ceil(ids.length / columns) * atlasCell);
+    var atlasCtx = atlas.getContext('2d');
     var readyIds = ids.map(function () { return 0; });
     for (var j = 0; j < ids.length; j++) {
+      if (progress) progress('正在准备曲绘 ' + (j + 1) + '/' + ids.length + '…');
       var id = ids[j], coverPath = api.cachePath('cover', id);
       try {
         var data = await read(bridge, coverPath), image;
@@ -115,32 +119,34 @@
           await bridge.files.writeText(coverPath, data);
         }
         image = await decode(data);
-        atlasCtx.drawImage(image, (j % 10) * 96, Math.floor(j / 10) * 96, 96, 96);
+        atlasCtx.drawImage(image, (j % columns) * atlasCell, Math.floor(j / columns) * atlasCell, atlasCell, atlasCell);
         readyIds[j] = id;
       } catch (error) { warnings.push('曲绘 ' + id + '：' + error.message); }
     }
-    var display = { covers: '', coverSize: 96, coverIds: readyIds, songInfo: selectedInfo }, encoded;
+    // 同步图片与图集必须一起放进首帧快照：放不下就逐级缩小图集，最后才省略曲绘。
+    var display = { covers: '', coverSize: atlasCell, coverIds: readyIds, songInfo: selectedInfo }, encoded = '';
     var baseImages = Object.assign({}, images);
     delete baseImages.covers; delete baseImages.coverIds; delete baseImages.songInfo; delete baseImages.coverSize;
-    // Respect both the file-response budget and the complete 512K wake snapshot.
-    // Leave room for the two glass textures prepared above and snapshot metadata.
-    var budget = Math.min(180000, 512 * 1024 - JSON.stringify({ profile: profile, images: baseImages }).length - 24000);
-    var qualities = [.7, .55, .4, .25];
-    for (var cell = 96; cell >= 64; cell -= 16) {
-      var packed = atlas;
-      if (cell !== 96) {
-        packed = surface(cell * 10, Math.ceil(ids.length / 10) * cell);
-        packed.getContext('2d').drawImage(atlas, 0, 0, packed.width, packed.height);
+    var budget = 512 * 1024 - JSON.stringify({ profile: profile, images: baseImages }).length - 24000;
+    var cells = [96, 80, 64], qualities = [.75, .6, .5, .4];
+    for (var c = 0; c < cells.length && !encoded; c++) {
+      var cell = cells[c], packedAtlas = atlas;
+      if (cell !== atlasCell) {
+        packedAtlas = surface(cell * columns, Math.ceil(ids.length / columns) * cell);
+        packedAtlas.getContext('2d').drawImage(atlas, 0, 0, packedAtlas.width, packedAtlas.height);
       }
       display.coverSize = cell;
       for (var q = 0; q < qualities.length; q++) {
-        display.covers = packed.toDataURL('image/webp', qualities[q]);
-        encoded = JSON.stringify(display);
-        if (encoded.length <= budget) break;
+        display.covers = packedAtlas.toDataURL('image/webp', qualities[q]);
+        var text = JSON.stringify(display);
+        if (text.length <= budget) { encoded = text; break; }
       }
-      if (encoded.length <= budget) break;
     }
-    if (encoded.length > budget) throw new Error('曲绘图集超过背屏读取上限');
+    if (!encoded) {
+      display = { covers: '', coverSize: atlasCell, coverIds: [], songInfo: selectedInfo };
+      encoded = JSON.stringify(display);
+      warnings.push('曲绘放不下首帧快照，已暂时省略');
+    }
     await bridge.files.writeText('cache/display-' + profile.account + '.json', encoded);
     return warnings;
   }

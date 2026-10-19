@@ -150,7 +150,8 @@
       return null;
     }
     try {
-      var renderer = rendererFactory.create(dom.canvas, { assetBase: 'assets/' });
+      var renderer = rendererFactory.create(dom.canvas, { assetBase: 'assets/',
+        loadCover: function (id) { return state.repository.getCover(id); } });
       window.MaiPullRefresh.attach(dom.canvas, {
         size: renderer.size, canRefresh: function () { return false; }, onPull: function () {},
         onSwipe: renderer.swipe, onTap: renderer.tap
@@ -199,7 +200,7 @@
 
   async function prepareAssets(profile) {
     var result = await state.repository.prepareImages(profile, processImage);
-    var warnings = await window.MaiPrepareDisplay.prepare(profile, result.images, bridge, window.MaiWebRequest);
+    var warnings = await window.MaiPrepareDisplay.prepare(profile, result.images, bridge, window.MaiWebRequest, setStatus);
     result.warnings = result.warnings.concat(warnings);
     result.images = await state.repository.getImages(profile);
     return result;
@@ -212,7 +213,7 @@
     if (!bridge || !bridge.card || typeof bridge.card.requestRefresh !== 'function') return false;
     try {
       var page = api.normalizePage(await bridge.storage.get('cardPage'));
-      await bridge.card.saveSnapshot({ profile: state.profile, images: state.images, page: page });
+      await bridge.card.saveSnapshot({ profile: state.profile, images: api.snapshotImages(state.images), page: page });
       await bridge.card.requestRefresh();
       return true;
     } catch (error) {
@@ -279,6 +280,8 @@
   async function refreshPublic() {
     var ok = await runAction('正在读取公开资料…', async function () {
       var profile = await state.repository.refreshPublic();
+      await afterProfileChanged('公开资料已刷新');
+      await notifyCard();
       setStatus('正在准备曲绘与玻璃纹理…');
       var prepared = await prepareAssets(profile);
       if (prepared.warnings.length) showNotice('素材加载失败：' + prepared.warnings.join('；'));
@@ -291,8 +294,8 @@
   async function refreshFull(qr) {
     return runAction('正在查询完整资料…', async function () {
       var profile = await state.repository.refreshFull(qr);
-      state.profile = profile;
-      renderFacts();
+      await afterProfileChanged('完整资料已保存，正在准备素材…');
+      await notifyCard();
       // 付费结果已经保存；素材失败只提示，不会再次发起付费查询。
       var prepared = await prepareAssets(profile);
       state.images = prepared.images;
@@ -323,6 +326,8 @@
   async function retryAssets() {
     if (!state.repository || !state.profile) return false;
     return runAction('正在重试图片素材…', async function () {
+      await afterProfileChanged('正在读取素材缓存…');
+      await notifyCard();
       var prepared = await prepareAssets(state.profile);
       state.images = prepared.images;
       renderPreview();

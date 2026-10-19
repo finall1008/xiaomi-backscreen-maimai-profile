@@ -446,7 +446,7 @@ test('prepareImages 按尺寸处理并写入缓存，重复调用不再下载', 
   const processed = [];
   const processor = async (dataUrl, options) => {
     processed.push({ dataUrl, options });
-    return 'data:image/png;base64,PROCESSED-' + options.kind;
+    return (options.lossy ? 'data:image/webp;base64,PROCESSED-' : 'data:image/png;base64,PROCESSED-') + options.kind;
   };
   const profile = decoratedProfile({ frameId: 0, courseRank: 0, classRank: 0 });
   const fake = createFakeBridge({
@@ -462,14 +462,24 @@ test('prepareImages 按尺寸处理并写入缓存，重复调用不再下载', 
   const first = await repository.prepareImages(profile, processor);
   assert.deepEqual(first.warnings, []);
   assert.equal(first.images.icon, 'data:image/png;base64,PROCESSED-icon');
-  assert.equal(first.images.plate, 'data:image/png;base64,PROCESSED-plate');
+  assert.equal(first.images.plate, 'data:image/webp;base64,PROCESSED-plate', 'plate 按 WebP 编码');
   assert.equal(first.images.frame, undefined, 'id 为 0 的素材不准备');
   assert.equal(fake.calls.net.length, 2);
   assert.equal(processed[0].dataUrl, 'data:image/png;base64,AAAA');
   assert.deepEqual(processed[0].options, { kind: 'icon', maxWidth: 146, maxHeight: 146, lossy: false });
-  assert.deepEqual(processed[1].options, { kind: 'plate', maxWidth: 568, maxHeight: 92, lossy: false });
+  assert.deepEqual(processed[1].options, { kind: 'plate', maxWidth: 568, maxHeight: 92, lossy: true });
   assert.equal(fake.files['cache/images/icon-256001.txt'], 'data:image/png;base64,PROCESSED-icon');
-  assert.equal(fake.files['cache/images/plate-559501.txt'], 'data:image/png;base64,PROCESSED-plate');
+  assert.equal(fake.files['cache/images/plate-559501.txt'], 'data:image/webp;base64,PROCESSED-plate');
+  // plate 需要 WebP；旧缓存是 PNG 时就地转码，不重新下载。
+  fake.files['cache/images/plate-559501.txt'] = 'data:image/png;base64,LEGACY-PLATE';
+  const reconverted = await repository.prepareImages(profile, async (dataUrl, options) => {
+    assert.equal(dataUrl, 'data:image/png;base64,LEGACY-PLATE');
+    assert.equal(options.lossy, true);
+    return 'data:image/webp;base64,CONVERTED';
+  });
+  assert.equal(reconverted.images.plate, 'data:image/webp;base64,CONVERTED');
+  assert.equal(fake.files['cache/images/plate-559501.txt'], 'data:image/webp;base64,CONVERTED');
+  assert.equal(fake.calls.net.length, 2, '就地转码不重新下载');
 
   const second = await repository.prepareImages(profile, async () => {
     throw new Error('缓存命中时不应重新处理');
@@ -480,7 +490,7 @@ test('prepareImages 按尺寸处理并写入缓存，重复调用不再下载', 
 
   const images = await repository.getImages(profile);
   assert.deepEqual(Object.keys(images).sort(), ['icon', 'plate']);
-  assert.equal(images.plate, 'data:image/png;base64,PROCESSED-plate');
+  assert.equal(images.plate, 'data:image/webp;base64,CONVERTED');
 
   const other = await repository.getImages(decoratedProfile({ iconId: 999, plateId: 998, frameId: 0 }));
   assert.deepEqual(other, {}, '缓存按 kind+id 命中，不会跨 id 冒用');
@@ -612,4 +622,48 @@ test('公开 B35/B15 成绩入缓存，换号不沿用旧成绩', async () => {
   await repo.saveSettings({ publicQq: '999' });
   assert.deepEqual((await repo.getProfile()).b35, []);
   assert.deepEqual((await repo.getProfile()).b15, []);
+});
+
+
+test('getCover reads one local cached image without downloading or loading an atlas', async () => {
+  const fake = createFakeBridge({ files: {
+    'cache/images/cover-1.txt': 'data:image/webp;base64,AA',
+    'cache/song-info.json': JSON.stringify({ 1: { artist: '作者', maxDx: [100] } })
+  } });
+  const paths = [];
+  const read = fake.bridge.files.readText;
+  fake.bridge.files.readText = path => { paths.push(path); return read(path); };
+  const repository = MaiProfile.createRepository(fake.bridge);
+  const images = await repository.getImages({ b35: [{ song_id: 1, level_index: 3 }] });
+  assert.equal(images.covers, undefined, '没有图集文件时不冒用');
+  assert.ok(!paths.some(path => path.includes('cover-')), '不逐首读取曲绘文件');
+  assert.equal(await repository.getCover(1), 'data:image/webp;base64,AA');
+  assert.equal(await repository.getCover(2), '');
+  assert.equal(fake.calls.net.length, 0);
+});
+
+
+test('snapshot image reads select only the current icon, plate and frame, sequentially', async () => {
+  const fake = createFakeBridge({ files: {
+    'cache/images/icon-1.txt': 'data:image/png;base64,icon',
+    'cache/images/plate-2.txt': 'data:image/png;base64,plate',
+    'cache/images/frame-3.txt': 'data:image/webp;base64,frame'
+  } });
+  const reads = []; let active = false;
+  const read = fake.bridge.files.readText;
+  fake.bridge.files.readText = async path => {
+    assert.equal(active, false, '不能把多张大图合并到一个桥接批次'); active = true;
+    reads.push(path); await Promise.resolve();
+    try { return await read(path); } finally { active = false; }
+  };
+  const repo = MaiProfile.createRepository(fake.bridge);
+  const images = await repo.getSnapshotImages({ iconId: 1, plateId: 2, frameId: 3, courseRank: 4 });
+  assert.deepEqual(Object.keys(images), ['icon', 'plate', 'frame']);
+  assert.equal(reads.length, 3);
+  assert.deepEqual(MaiProfile.snapshotImages({ ...images, cover: 'cover' }), images, '单曲曲绘不进入快照');
+  assert.deepEqual(MaiProfile.snapshotImages({ ...images, glassScore: 'glass', covers: 'atlas', coverIds: [1], coverSize: 96, songInfo: { 1: {} } }),
+    { ...images, glassScore: 'glass', covers: 'atlas', coverIds: [1], coverSize: 96, songInfo: { 1: {} } }, '玻璃与图集随首帧同步送达');
+  const changed = await repo.getSnapshotImages({ iconId: 999 });
+  assert.deepEqual(changed, {}, '新 ID 缺缓存时不沿用旧 ID 图片');
+  assert.equal(fake.calls.net.length, 0);
 });

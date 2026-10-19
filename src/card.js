@@ -5,7 +5,8 @@
     if (root.__maiCardDispose) root.__maiCardDispose();
     var snapshot = bridge && bridge.card.readSnapshot();
     var page = root.MaiProfile.normalizePage(snapshot && snapshot.page);
-    var cachedProfile = snapshot && snapshot.profile, cachedImages = snapshot && snapshot.images || {};
+    var cachedProfile = snapshot && snapshot.profile;
+    var cachedImages = root.MaiProfile.snapshotImages(snapshot && snapshot.images);
     var dead = false, busy = false, loadRevision = 0, clearMessage = null, pageRevision = 0;
     function saveSnapshot() {
       if (!cachedProfile || dead) return;
@@ -18,7 +19,8 @@
       saveSnapshot();
       bridge.storage.set('cardPage', page).catch(function (error) { message(error.message || '页码保存失败'); });
     }
-    var renderer = root.MaiRenderer.create(canvas, { assetBase: 'assets/', page: page, onPageChange: pageChanged });
+    var renderer = root.MaiRenderer.create(canvas, { assetBase: 'assets/', page: page, onPageChange: pageChanged,
+      loadCover: function (id) { return repository.getCover(id); } });
     if (!bridge) {
       renderer.setRefreshState({ message: '未连接卡片桥' });
       root.__maiCardDispose = renderer.dispose;
@@ -40,7 +42,7 @@
       if (dead || revision !== loadRevision) return;
       var images = await repository.getImages(profile);
       if (dead || revision !== loadRevision) return;
-      cachedProfile = profile; cachedImages = images;
+      cachedProfile = profile; cachedImages = root.MaiProfile.snapshotImages(images);
       renderer.setProfile(profile, images);
       saveSnapshot();
     }

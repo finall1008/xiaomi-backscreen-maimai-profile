@@ -29,6 +29,7 @@
     var profile = {}, dynamic = {}, images = {}, sources = {}, pending = {}, dead = false, frame = null;
     var page = options.page === 1 || options.page === 2 ? options.page : 0;
     var state = pageState(page), animation = null, drag = null, selected = null, selectedAccount = null;
+    var coverSong = null, coverRequest = 0, coverPending = false;
     var refresh = { pull: 0, busy: false, message: '' };
     var reduced = root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches;
     function clock() { return root.performance && root.performance.now ? root.performance.now() : Date.now(); }
@@ -49,6 +50,24 @@
       };
       item.onerror = function () { if (!dead && pending[key] === item) { delete pending[key]; requestDraw(); } };
       item.src = source;
+    }
+    function loadScoreCover() {
+      var id = selected && selected.song_id;
+      // 图集已随快照送达时不需要再单独读这张曲绘。
+      if (id && images.covers && (dynamic.coverIds || []).indexOf(id) >= 0) return;
+      if (id === coverSong && (sources.cover || coverPending)) return;
+      if (id !== coverSong) image('cover', '');
+      coverSong = id;
+      var revision = ++coverRequest;
+      coverPending = false;
+      if (!id || !options.loadCover) return;
+      coverPending = true;
+      options.loadCover(id).then(function (source) {
+        if (dead || revision !== coverRequest) return;
+        coverPending = false; image('cover', source || ''); requestDraw();
+      }, function () {
+        if (!dead && revision === coverRequest) coverPending = false;
+      });
     }
     function round(x, y, w, h, r) {
       ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -135,6 +154,7 @@
       ctx.save(); round(340, 174, 156, 156, 10); ctx.clip();
       var cell = dynamic.coverSize || 96;
       if (cover >= 0 && images.covers) ctx.drawImage(images.covers, (cover % 10) * cell, Math.floor(cover / 10) * cell, cell, cell, 340, 174, 156, 156);
+      else paint('cover', 340, 174, 156, 156);
       ctx.restore();
       text(s.title, 34, 518, 193, 350, '#252331', 800);
       text(info.artist || '', 19, 519, 235, 347, '#5f576c', 550);
@@ -222,6 +242,7 @@
       var pool = (profile.b35 || []).concat(profile.b15 || []);
       var current = selected && selectedAccount === profile.account && pool.filter(function (s) { return s.song_id === selected.song_id && s.level_index === selected.level_index; })[0];
       selected = current || (pool.length ? pool[Math.floor(Math.random() * pool.length)] : null); selectedAccount = profile.account;
+      loadScoreCover();
       var grade = selected && selected.rate, fc = selected && selected.fc, fs = selected && selected.fs;
       image('grade', grades.indexOf(grade) >= 0 ? assetBase + 'music_icon_' + grade + '.png' : '');
       image('fc', ['fc', 'fcp', 'ap', 'app'].indexOf(fc) >= 0 ? assetBase + 'music_icon_' + fc + '.png' : '');

@@ -43,7 +43,7 @@ test('rating tier matches existing thresholds', () => {
 });
 
 
-function animatedRenderer(random) {
+function animatedRenderer(random, loadCover) {
   const frames = new Map(), texts = [], pictures = [];
   let id = 0, time = 0, choices = 0;
   const ctx = new Proxy({
@@ -66,7 +66,7 @@ function animatedRenderer(random) {
   math.random = () => { choices++; return typeof random === 'function' ? random() : random; };
   vm.runInNewContext(readFileSync('src/shared/render.js', 'utf8'), { window, Math: math });
   const changes = [];
-  const renderer = window.MaiRenderer.create({ width: 912, height: 596, getContext: () => ctx }, { onPageChange: p => changes.push(p) });
+  const renderer = window.MaiRenderer.create({ width: 912, height: 596, getContext: () => ctx }, { onPageChange: p => changes.push(p), loadCover });
   function step(ms = 0) {
     time += ms; const pending = [...frames.values()]; frames.clear(); texts.length = pictures.length = 0;
     pending.forEach(fn => fn(time));
@@ -98,15 +98,16 @@ test('one random B35/B15 selection per wake survives refreshes and page changes;
   const profile = { account: '123', name: '玩家', b35: [a], b15: [b] };
   for (const [random, title] of [[0, a.title], [.999, b.title]]) {
     const c = animatedRenderer(random);
-    c.renderer.setProfile(profile, { icon: 'avatar', plate: 'plate', frame: 'frame', covers: 'atlas', coverIds: [1, 2], coverSize: 80 });
+    c.renderer.setProfile(profile, { icon: 'avatar', plate: 'plate', frame: 'frame', covers: 'atlas', coverIds: [1, 2], coverSize: 96 });
     c.renderer.setPage(2, true); c.step();
     assert.ok(c.texts.some(t => t.value === title));
     assert.equal(c.texts.find(t => t.value === '290').font, '900 48px sans-serif');
-    assert.equal(c.pictures.find(p => p.source === 'atlas').bounds[2], 80, '按实际压缩图集尺寸裁切曲绘');
+    const atlas = c.pictures.find(p => p.source === 'atlas');
+    assert.ok(atlas && atlas.bounds[2] === 96 && atlas.bounds[4] === 340, '曲绘从同步图集裁切绘制');
     const wallpaper = c.pictures.find(p => p.source === 'frame');
     assert.equal(wallpaper.bounds[0] + wallpaper.bounds[2], 912, '保留上游 v1.0.5 的背景右对齐');
     assert.equal(c.choices, 1);
-    c.renderer.setProfile(profile, { icon: 'avatar', plate: 'plate', frame: 'frame' });
+    c.renderer.setProfile(profile, { icon: 'avatar', plate: 'plate', frame: 'frame', covers: 'atlas', coverIds: [1, 2], coverSize: 96 });
     c.renderer.setPage(1); c.step(340);
     assert.equal(c.frames.size, 1);
     c.step(680);
@@ -123,4 +124,34 @@ test('one random B35/B15 selection per wake survives refreshes and page changes;
     assert.equal(c.frames.size, 0);
     c.renderer.dispose();
   }
+});
+
+
+test('only the selected cover is read asynchronously; late replies cannot replace a new selection', async () => {
+  let random = 0;
+  const reads = [], replies = [];
+  const c = animatedRenderer(() => random, id => {
+    reads.push(id); return new Promise(resolve => replies.push(resolve));
+  });
+  const a = { song_id: 1, title: 'A', level_index: 3, ds: 13, achievements: 100, dxScore: 1000, ra: 290 };
+  const profile = { account: '123', b35: [a], b15: [{ ...a, song_id: 2, title: 'B' }] };
+  c.renderer.setProfile(profile); c.renderer.setProfile(profile);
+  assert.deepEqual(reads, [1], '同一首正在读取时不重复读取');
+  c.renderer.setPage(2, true); c.step();
+  random = .999; c.renderer.rerollScore();
+  assert.deepEqual(reads, [1, 2]);
+  replies[1]('coverB'); await Promise.resolve();
+  assert.ok(!c.pictures.some(p => p.source === 'coverB'), '回调不在 RAF 外绘制');
+  c.step();
+  assert.deepEqual(c.pictures.find(p => p.source === 'coverB').bounds, [340, 174, 156, 156]);
+  replies[0]('coverA'); await Promise.resolve();
+  c.renderer.requestDraw(); c.step();
+  assert.ok(!c.pictures.some(p => p.source === 'coverA'));
+  assert.ok(c.pictures.some(p => p.source === 'coverB'));
+  c.renderer.setProfile(profile);
+  assert.deepEqual(reads, [1, 2]);
+  random = 0; c.renderer.rerollScore(); c.step();
+  assert.ok(!c.pictures.some(p => p.source === 'coverB'), '切换曲目立即清除上一首曲绘');
+  c.renderer.dispose(); replies[2]('coverAfterDispose'); await Promise.resolve();
+  assert.equal(c.frames.size, 0);
 });

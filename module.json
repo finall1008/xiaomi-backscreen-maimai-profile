@@ -1,8 +1,8 @@
 {
   "id": "dev.finall.maiprofile",
   "name": "舞萌背屏",
-  "version": "1.1.0",
-  "versionCode": 8,
+  "version": "1.1.3",
+  "versionCode": 11,
   "apiVersion": 2,
   "description": "舞萌三页背屏卡：壁纸、资料与开屏随机 B35/B15 成绩，记忆页码，支持下拉免费刷新。",
   "author": "finall1008",

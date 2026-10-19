@@ -33,6 +33,9 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
   /** bridge.files.readText 的上限；每张缓存文本必须能读回来。 */
   var MAX_CACHE_BYTES = 512 * 1024;
   var IMAGE_KINDS = ['icon', 'plate', 'frame', 'course', 'class'];
+  var SNAPSHOT_IMAGE_KINDS = ['icon', 'plate', 'frame'];
+  /** 与首帧一起同步送达的缓存字段：玻璃纹理与曲绘图集。 */
+  var SNAPSHOT_IMAGE_EXTRAS = ['glassProfile', 'glassScore', 'covers', 'coverIds', 'coverSize', 'songInfo'];
   /** 资料字段 -> 图片缓存键。 */
   var IMAGE_ID_FIELDS = {
     icon: 'iconId',
@@ -52,7 +55,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     plate: {
       maxWidth: 568,
       maxHeight: 92,
-      lossy: false,
+      lossy: true,
       mime: 'image/png'
     },
     frame: {
@@ -81,6 +84,18 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
   }
   function cachePath(kind, id) {
     return IMAGE_CACHE_DIR + '/' + kind + '-' + id + '.txt';
+  }
+
+  /** AOD 首帧只保留头像、姓名框和背景；曲绘仍按当前歌曲异步读取。 */
+  function snapshotImages(images) {
+    var selected = {};
+    SNAPSHOT_IMAGE_KINDS.forEach(function (kind) {
+      if (images && images[kind]) selected[kind] = images[kind];
+    });
+    SNAPSHOT_IMAGE_EXTRAS.forEach(function (key) {
+      if (images && images[key] !== undefined) selected[key] = images[key];
+    });
+    return selected;
   }
   function now() {
     return Date.now();
@@ -551,7 +566,25 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _readCachedImage.apply(this, arguments);
     }
-    function getImages(_x7) {
+    function readProfileImages(_x7, _x8) {
+      return _readProfileImages.apply(this, arguments);
+    }
+    function _readProfileImages() {
+      _readProfileImages = _asyncToGenerator(function* (profile, kinds) {
+        var current = normalizeProfile(profile);
+        var images = {};
+        for (var i = 0; i < kinds.length; i++) {
+          var kind = kinds[i];
+          var id = current[IMAGE_ID_FIELDS[kind]];
+          if (!id || id <= 0) continue;
+          var text = yield readCachedImage(cachePath(kind, id));
+          if (text) images[kind] = text;
+        }
+        return images;
+      });
+      return _readProfileImages.apply(this, arguments);
+    }
+    function getImages(_x9) {
       return _getImages.apply(this, arguments);
     }
     /**
@@ -562,14 +595,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     function _getImages() {
       _getImages = _asyncToGenerator(function* (profile) {
         var current = normalizeProfile(profile);
-        var images = {};
-        for (var i = 0; i < IMAGE_KINDS.length; i++) {
-          var kind = IMAGE_KINDS[i];
-          var id = current[IMAGE_ID_FIELDS[kind]];
-          if (!id || id <= 0) continue;
-          var text = yield readCachedImage(cachePath(kind, id));
-          if (text) images[kind] = text;
-        }
+        var images = yield readProfileImages(current, IMAGE_KINDS);
         // Read large files sequentially: the bridge batches responses with a size limit.
         var glassProfile = yield readCachedImage(cachePath('glass-profile-v2', current.frameId));
         var glassScore = yield readCachedImage(cachePath('glass-score-v2', current.frameId));
@@ -588,7 +614,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _getImages.apply(this, arguments);
     }
-    function prepareImages(_x8, _x9) {
+    function prepareImages(_x0, _x1) {
       return _prepareImages.apply(this, arguments);
     }
     function _prepareImages() {
@@ -603,9 +629,25 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
           var spec = IMAGE_SPECS[kind];
           var path = cachePath(kind, id);
           var cached = yield readCachedImage(path);
-          if (cached) {
+          if (cached && (!spec.lossy || cached.indexOf('data:image/webp') === 0)) {
             images[kind] = cached;
             continue;
+          }
+          // 编码策略调整后（如 plate 由 PNG 改为 WebP），旧缓存就地转码，不为此重新下载。
+          if (cached && typeof imageProcessor === 'function') {
+            try {
+              var converted = yield imageProcessor(cached, {
+                kind: kind,
+                maxWidth: spec.maxWidth,
+                maxHeight: spec.maxHeight,
+                lossy: spec.lossy
+              });
+              if (typeof converted === 'string' && converted.indexOf('data:') === 0 && converted.length <= MAX_CACHE_BYTES) {
+                yield bridge.files.writeText(path, converted);
+                images[kind] = converted;
+                continue;
+              }
+            } catch (_) {/* 转码失败则按缺缓存处理，走下载。 */}
           }
           if (typeof imageProcessor !== 'function') {
             warnings.push(kind + '：缺少图片处理器');
@@ -661,6 +703,12 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       refreshFull: refreshFull,
       checkIn: checkIn,
       getImages: getImages,
+      getSnapshotImages: function (profile) {
+        return readProfileImages(profile, SNAPSHOT_IMAGE_KINDS);
+      },
+      getCover: function (songId) {
+        return readCachedImage(cachePath('cover', songId));
+      },
       prepareImages: prepareImages
     };
   }
@@ -670,6 +718,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     normalizeProfile: normalizeProfile,
     normalizeSettings: normalizeSettings,
     normalizePage: normalizePage,
+    snapshotImages: snapshotImages,
     mergePublicProfile: mergePublicProfile,
     parseOfficialQr: parseOfficialQr,
     imageUrl: imageUrl,
@@ -746,6 +795,9 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       drag = null,
       selected = null,
       selectedAccount = null;
+    var coverSong = null,
+      coverRequest = 0,
+      coverPending = false;
     var refresh = {
       pull: 0,
       busy: false,
@@ -784,6 +836,26 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         }
       };
       item.src = source;
+    }
+    function loadScoreCover() {
+      var id = selected && selected.song_id;
+      // 图集已随快照送达时不需要再单独读这张曲绘。
+      if (id && images.covers && (dynamic.coverIds || []).indexOf(id) >= 0) return;
+      if (id === coverSong && (sources.cover || coverPending)) return;
+      if (id !== coverSong) image('cover', '');
+      coverSong = id;
+      var revision = ++coverRequest;
+      coverPending = false;
+      if (!id || !options.loadCover) return;
+      coverPending = true;
+      options.loadCover(id).then(function (source) {
+        if (dead || revision !== coverRequest) return;
+        coverPending = false;
+        image('cover', source || '');
+        requestDraw();
+      }, function () {
+        if (!dead && revision === coverRequest) coverPending = false;
+      });
     }
     function round(x, y, w, h, r) {
       ctx.beginPath();
@@ -951,7 +1023,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       round(340, 174, 156, 156, 10);
       ctx.clip();
       var cell = dynamic.coverSize || 96;
-      if (cover >= 0 && images.covers) ctx.drawImage(images.covers, cover % 10 * cell, Math.floor(cover / 10) * cell, cell, cell, 340, 174, 156, 156);
+      if (cover >= 0 && images.covers) ctx.drawImage(images.covers, cover % 10 * cell, Math.floor(cover / 10) * cell, cell, cell, 340, 174, 156, 156);else paint('cover', 340, 174, 156, 156);
       ctx.restore();
       text(s.title, 34, 518, 193, 350, '#252331', 800);
       text(info.artist || '', 19, 519, 235, 347, '#5f576c', 550);
@@ -1115,6 +1187,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       })[0];
       selected = current || (pool.length ? pool[Math.floor(Math.random() * pool.length)] : null);
       selectedAccount = profile.account;
+      loadScoreCover();
       var grade = selected && selected.rate,
         fc = selected && selected.fc,
         fs = selected && selected.fs;
@@ -1322,8 +1395,8 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     if (root.__maiCardDispose) root.__maiCardDispose();
     var snapshot = bridge && bridge.card.readSnapshot();
     var page = root.MaiProfile.normalizePage(snapshot && snapshot.page);
-    var cachedProfile = snapshot && snapshot.profile,
-      cachedImages = snapshot && snapshot.images || {};
+    var cachedProfile = snapshot && snapshot.profile;
+    var cachedImages = root.MaiProfile.snapshotImages(snapshot && snapshot.images);
     var dead = false,
       busy = false,
       loadRevision = 0,
@@ -1352,7 +1425,10 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     var renderer = root.MaiRenderer.create(canvas, {
       assetBase: 'assets/',
       page: page,
-      onPageChange: pageChanged
+      onPageChange: pageChanged,
+      loadCover: function (id) {
+        return repository.getCover(id);
+      }
     });
     if (!bridge) {
       renderer.setRefreshState({
@@ -1388,7 +1464,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
         var images = yield repository.getImages(profile);
         if (dead || revision !== loadRevision) return;
         cachedProfile = profile;
-        cachedImages = images;
+        cachedImages = root.MaiProfile.snapshotImages(images);
         renderer.setProfile(profile, images);
         saveSnapshot();
       });

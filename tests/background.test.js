@@ -5,8 +5,8 @@ const { readFileSync } = require('node:fs');
 const MaiProfile = require('../src/shared/profile.js');
 
 function background({ qq = '123', response, saveSnapshot } = {}) {
-  const calls = [], snapshots = [];
-  let profile = { account: qq, name: '缓存玩家', rating: 14000, iconId: 7, title: '称号', fullUpdatedAt: 100 };
+  const calls = [], snapshots = [], files = [];
+  let profile = { account: qq, name: '缓存玩家', rating: 14000, iconId: 7, plateId: 8, frameId: 9, title: '称号', fullUpdatedAt: 100 };
   const bridge = {
     config: { async get() { return { publicQq: qq, autoRefresh: false, refreshIntervalMinutes: 120 }; } },
     storage: {
@@ -14,8 +14,9 @@ function background({ qq = '123', response, saveSnapshot } = {}) {
       async set(key, value) { assert.equal(key, 'profile'); profile = value; }
     },
     files: { async readText(path) {
-      if (path === 'cache/images/icon-7.txt') return 'data:image/png;base64,AA';
-      throw new Error('not cached');
+      files.push(path);
+      assert.match(path, /^cache\/images\/(icon-7|plate-8|frame-9|glass-profile-v2-9|glass-score-v2-9)\.txt$|^cache\/display-123\.json$/);
+      return 'data:image/png;base64,' + path;
     } },
     net: { async request(request) {
       calls.push(request);
@@ -29,10 +30,10 @@ function background({ qq = '123', response, saveSnapshot } = {}) {
   };
   const context = vm.createContext({ bridge, MaiProfile });
   vm.runInContext(readFileSync('src/background.js', 'utf8'), context);
-  return { refresh: context.refresh, calls, snapshots, get profile() { return profile; } };
+  return { refresh: context.refresh, calls, snapshots, files, get profile() { return profile; } };
 }
 
-test('background refresh fetches only public data and awaits a compatible cached-image snapshot', async () => {
+test('background refresh fetches only public data and awaits a snapshot retaining the three cached profile images', async () => {
   let finishSave;
   const saved = new Promise(resolve => { finishSave = resolve; });
   const b = background({ saveSnapshot: () => saved });
@@ -51,7 +52,11 @@ test('background refresh fetches only public data and awaits a compatible cached
   assert.equal(snapshot.profile.playCount, 12);
   assert.equal(snapshot.profile.title, '称号');
   assert.equal(snapshot.profile.fullUpdatedAt, 100);
-  assert.equal(snapshot.images.icon, 'data:image/png;base64,AA');
+  assert.deepEqual(Object.keys(snapshot.images).sort(), ['frame', 'glassProfile', 'glassScore', 'icon', 'plate']);
+  assert.ok(snapshot.images.icon.endsWith('icon-7.txt'));
+  assert.ok(snapshot.images.plate.endsWith('plate-8.txt'));
+  assert.ok(snapshot.images.frame.endsWith('frame-9.txt'));
+  assert.equal(b.files.length, 5, '后台读取三张资料图片与两块玻璃，不逐首读曲绘文件');
   assert.deepEqual(snapshot.profile, b.profile);
 });
 
