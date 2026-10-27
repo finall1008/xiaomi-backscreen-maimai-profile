@@ -6,8 +6,9 @@
  * 直接当普通网页打开时不会伪造 bridge，也不会发送任何真实请求。
  *
  * 责任划分：
- *   设置页：保存设置、公开刷新、完整资料查询（2 Token）、签到、动态图片处理与预览。
- *   卡片：显示缓存、下拉手动免费刷新；设置页写入后调用 bridge.card.requestRefresh() 通知它。
+ *   设置页：二维码 + Turnstile 绑定账号、快速刷新、
+ *   完整资料更新、动态图片处理与预览。
+ *   卡片：显示缓存、下拉快速刷新；设置页写入后调用 bridge.card.requestRefresh() 通知它。
  */
 (function () {
   'use strict';
@@ -23,10 +24,16 @@
     profile: null,
     images: {},
     settings: null,
-    notice: ''
+    notice: '',
+    rebinding: false,
+    qrNoticeAcknowledged: false,
+    assetBusy: false
   };
 
   var dom = {};
+  var pendingTurnstile = null;
+  var pendingQrNotice = null;
+  var qrNoticeBypass = false;
 
   function byId(id) {
     return document.getElementById(id);
@@ -36,23 +43,38 @@
     dom.canvas = byId('preview');
     dom.factName = byId('fact-name');
     dom.factTitle = byId('fact-title');
-    dom.factPublic = byId('fact-public');
+    dom.factFast = byId('fact-fast');
     dom.factFull = byId('fact-full');
     dom.status = byId('status');
     dom.error = byId('error');
     dom.notice = byId('notice');
-    dom.refreshPublic = byId('refresh-public');
+    dom.refreshFast = byId('refresh-fast');
     dom.openFull = byId('open-full');
-    dom.checkIn = byId('check-in');
     dom.retryAssets = byId('retry-assets');
     dom.fullPanel = byId('full-panel');
     dom.fullQr = byId('full-qr');
     dom.fullCancel = byId('full-cancel');
     dom.fullConfirm = byId('full-confirm');
-    dom.setQq = byId('set-qq');
-    dom.setToken = byId('set-token');
-    dom.save = byId('save');
-    dom.actionButtons = [dom.refreshPublic, dom.openFull, dom.checkIn, dom.retryAssets, dom.fullConfirm, dom.fullCancel, dom.save];
+    dom.fastPanel = byId('fast-panel');
+    dom.fastUnbound = byId('fast-unbound');
+    dom.fastUser = byId('fast-user');
+    dom.fastQrField = byId('fast-qr-field');
+    dom.fastQr = byId('fast-qr');
+    dom.bindFast = byId('bind-fast');
+    dom.rebindFast = byId('rebind-fast');
+    dom.turnstilePanel = byId('turnstile-panel');
+    dom.turnstileFrame = byId('turnstile-frame');
+    dom.turnstileCancel = byId('turnstile-cancel');
+    dom.qrNotice = byId('qr-notice');
+    dom.qrNoticeNever = byId('qr-notice-never');
+    dom.qrNoticeCancel = byId('qr-notice-cancel');
+    dom.qrNoticeAccept = byId('qr-notice-accept');
+    dom.actionButtons = [
+      dom.refreshFast, dom.openFull, dom.retryAssets,
+      dom.fullConfirm, dom.fullCancel, dom.bindFast, dom.rebindFast
+    ];
+    if (dom.turnstilePanel) dom.turnstilePanel.hidden = true;
+    if (dom.turnstileFrame) dom.turnstileFrame.src = 'about:blank';
   }
 
   /* ---------- 视图 ---------- */
@@ -107,7 +129,7 @@
     dom.actionButtons.forEach(function (button) {
       if (button) button.disabled = locked;
     });
-    [dom.setQq, dom.setToken].forEach(function (input) {
+    [dom.fastQr, dom.fullQr].forEach(function (input) {
       if (input) input.disabled = locked;
     });
   }
@@ -128,17 +150,40 @@
     var profile = state.profile || api.emptyProfile();
     if (dom.factName) dom.factName.textContent = text(profile.name, '—');
     if (dom.factTitle) dom.factTitle.textContent = text(profile.title, '—');
-    if (dom.factPublic) dom.factPublic.textContent = formatTime(profile.publicUpdatedAt);
+    if (dom.factFast) dom.factFast.textContent = formatTime(profile.publicUpdatedAt);
     if (dom.factFull) dom.factFull.textContent = formatTime(profile.fullUpdatedAt);
-    // 公开成绩也有曲绘和玻璃纹理，可单独重试，不重复付费查询。
+    // 快速刷新成绩也有曲绘和玻璃纹理，可单独重试，不重复完整查询。
     if (dom.retryAssets) dom.retryAssets.hidden = !(profile.fullUpdatedAt > 0 || profile.publicUpdatedAt > 0);
+  }
+
+  function boundAccountId(settings) {
+    if (!settings || settings.accountId === undefined || settings.accountId === null) return '';
+    return String(settings.accountId).trim();
+  }
+
+  function renderBindState() {
+    var id = boundAccountId(state.settings);
+    var bound = id !== '';
+    var showForm = !bound || state.rebinding === true;
+    if (dom.fastUnbound) {
+      dom.fastUnbound.hidden = bound;
+      if (!bound) {
+        dom.fastUnbound.textContent = '尚未绑定账号。请粘贴一次性二维码或支持的官方图片地址；提交时会要求完成人机验证。绑定后只保存本机凭据，不保存游戏 UserID。';
+      }
+    }
+    if (dom.fastUser) {
+      dom.fastUser.hidden = !bound;
+      dom.fastUser.textContent = bound ? '已绑定本机账号' : '';
+    }
+    if (dom.fastQrField) dom.fastQrField.hidden = !showForm;
+    if (dom.bindFast) dom.bindFast.hidden = !showForm;
+    if (dom.rebindFast) dom.rebindFast.hidden = !bound || showForm;
   }
 
   function fillSettingsForm(settings) {
     if (!settings) return;
-    if (dom.setQq) dom.setQq.value = settings.publicQq || '';
-    // 令牌只写入输入框，不写日志、不放进页面文本。
-    if (dom.setToken) dom.setToken.value = settings.gatewayToken || '';
+    state.settings = settings;
+    renderBindState();
   }
 
   /* ---------- 预览组件（由构建产物提供 window.MaiRenderer） ---------- */
@@ -198,12 +243,174 @@
     });
   }
 
-  async function prepareAssets(profile) {
+  async function prepareAssets(profile, onProgress, deadline, options) {
     var result = await state.repository.prepareImages(profile, processImage);
-    var warnings = await window.MaiPrepareDisplay.prepare(profile, result.images, bridge, window.MaiWebRequest, setStatus);
-    result.warnings = result.warnings.concat(warnings);
+    if (!options || options.covers !== false) {
+      var warnings = await window.MaiPrepareDisplay.prepare(
+        profile,
+        result.images,
+        bridge,
+        window.MaiWebRequest,
+        onProgress || setStatus,
+        deadline,
+        { maxNewCovers: (options && options.maxNewCovers) || 15 }
+      );
+      result.warnings = result.warnings.concat(warnings);
+    }
     result.images = await state.repository.getImages(profile);
     return result;
+  }
+
+  function warningSummary(warnings) {
+    if (!warnings || !warnings.length) return '';
+    if (warnings.length <= 3) return warnings.join('；');
+    return '共 ' + warnings.length + ' 项：' + warnings.slice(0, 3).join('；') + '…';
+  }
+
+  /**
+   * 数据刷新已经保存后，素材准备异步进行，不锁住页面按钮。
+   * 失败只提示，不把已经成功的资料刷新回滚。
+   */
+  function prepareAssetsInBackground(profile, successMessage, options) {
+    if (!state.repository || !profile || state.assetBusy) return Promise.resolve(false);
+    state.assetBusy = true;
+    var prefix = successMessage + ' · ';
+    setStatus(prefix + '正在准备素材…');
+    var deadline = Date.now() + 45000;
+    function onProgress(message) {
+      setStatus(prefix + String(message || '正在准备素材…').replace(/^正在/, ''));
+    }
+    return prepareAssets(profile, onProgress, deadline, options)
+      .then(function (prepared) {
+        state.images = prepared.images;
+        renderPreview();
+        var warning = warningSummary(prepared.warnings);
+        showNotice(warning ? '素材加载失败：' + warning : '');
+        return notifyCard().then(function (notified) {
+          var suffix = warning ? '，部分素材失败' : '';
+          setStatus(successMessage + suffix + (notified ? '' : '，背屏通知失败'));
+        });
+      })
+      .catch(function (error) {
+        showNotice('素材加载失败：' + errorText(error));
+        setStatus(successMessage + '，素材加载失败');
+      })
+      .then(function () {
+        state.assetBusy = false;
+        renderRefreshState();
+      });
+  }
+
+  /* ---------- 二维码使用提示 ---------- */
+
+  function showQrNotice() {
+    if (state.qrNoticeAcknowledged) return Promise.resolve(true);
+    if (pendingQrNotice) return pendingQrNotice;
+    pendingQrNotice = new Promise(function (resolve) {
+      var panel = dom.qrNotice;
+      var never = dom.qrNoticeNever;
+      if (!panel) {
+        state.qrNoticeAcknowledged = true;
+        pendingQrNotice = null;
+        resolve(true);
+        return;
+      }
+      if (never) never.checked = false;
+      function close(accepted) {
+        panel.hidden = true;
+        if (dom.qrNoticeAccept && typeof dom.qrNoticeAccept.removeEventListener === 'function') {
+          dom.qrNoticeAccept.removeEventListener('click', onAccept);
+        }
+        if (dom.qrNoticeCancel && typeof dom.qrNoticeCancel.removeEventListener === 'function') {
+          dom.qrNoticeCancel.removeEventListener('click', onCancel);
+        }
+        if (accepted) {
+          if (never && never.checked) {
+            state.qrNoticeAcknowledged = true;
+            if (bridge && bridge.storage && typeof bridge.storage.set === 'function') {
+              bridge.storage.set('qrNoticeAcknowledged', true).catch(function () {});
+            }
+          } else {
+            // 只豁免当前这次 focus；下次重新填写二维码仍提示。
+            qrNoticeBypass = true;
+          }
+        }
+        pendingQrNotice = null;
+        resolve(accepted);
+      }
+      function onAccept() { close(true); }
+      function onCancel() { close(false); }
+      if (dom.qrNoticeAccept) dom.qrNoticeAccept.addEventListener('click', onAccept);
+      if (dom.qrNoticeCancel) dom.qrNoticeCancel.addEventListener('click', onCancel);
+      panel.hidden = false;
+    });
+    return pendingQrNotice;
+  }
+
+  function guardQrInput(input) {
+    if (!input || state.qrNoticeAcknowledged) return;
+    if (qrNoticeBypass) {
+      qrNoticeBypass = false;
+      return;
+    }
+    input.blur();
+    showQrNotice().then(function (accepted) {
+      if (accepted && input) input.focus();
+    });
+  }
+
+  /* ---------- Cloudflare Turnstile ---------- */
+
+  function acquireTurnstile() {
+    if (pendingTurnstile) return Promise.reject(new Error('人机验证正在进行'));
+    return new Promise(function (resolve, reject) {
+      var frame = dom.turnstileFrame;
+      var panel = dom.turnstilePanel;
+      if (!frame || !api || !api.challengeUrl) {
+        reject(new Error('人机验证组件不可用'));
+        return;
+      }
+      var origin;
+      var originMatch = /^(https?:\/\/[^/]+)/.exec(api.challengeUrl);
+      if (!originMatch) {
+        reject(new Error('人机验证地址无效'));
+        return;
+      }
+      origin = originMatch[1];
+      var settled = false;
+      var timer = null;
+      function cleanup() {
+        if (settled) return;
+        settled = true;
+        if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
+        if (typeof window.removeEventListener === 'function') window.removeEventListener('message', onMessage);
+        frame.src = 'about:blank';
+        if (panel) panel.hidden = true;
+        pendingTurnstile = null;
+      }
+      function finish(error, token) {
+        if (settled) return;
+        cleanup();
+        if (error) reject(error);
+        else resolve(token);
+      }
+      function onMessage(event) {
+        if (event.source !== frame.contentWindow || event.origin !== origin) return;
+        var message = event.data || {};
+        if (message.type === 'maimai-turnstile' && typeof message.token === 'string' && message.token) {
+          finish(null, message.token);
+        } else if (message.type === 'maimai-turnstile-error') {
+          finish(new Error('人机验证未通过'));
+        }
+      }
+      window.addEventListener('message', onMessage);
+      pendingTurnstile = { cancel: function () { finish(new Error('已取消人机验证')); } };
+      if (panel) panel.hidden = false;
+      frame.src = api.challengeUrl + '?v=' + Date.now();
+      if (typeof window.setTimeout === 'function') {
+        timer = window.setTimeout(function () { finish(new Error('人机验证超时')); }, 120000);
+      }
+    });
   }
 
   /* ---------- 与卡片联动 ---------- */
@@ -277,87 +484,64 @@
     setStatus(message);
   }
 
-  async function refreshPublic() {
-    var ok = await runAction('正在读取公开资料…', async function () {
-      var profile = await state.repository.refreshPublic();
-      await afterProfileChanged('公开资料已刷新');
+  function openBindPanel() {
+    if (state.busy || !state.repository) return;
+    state.rebinding = true;
+    renderBindState();
+    if (dom.fastPanel && typeof dom.fastPanel.scrollIntoView === 'function') {
+      dom.fastPanel.scrollIntoView({ block: 'nearest' });
+    }
+    if (dom.fastQr && typeof dom.fastQr.focus === 'function') dom.fastQr.focus();
+  }
+
+  function beginRebind() {
+    if (state.busy || !state.repository) return;
+    if (dom.fastQr) dom.fastQr.value = '';
+    openBindPanel();
+  }
+
+  async function refreshFast() {
+    if (state.busy || !state.repository) return false;
+    if (!boundAccountId(state.settings)) {
+      showError('');
+      openBindPanel();
+      setStatus('请先在主屏绑定账号');
+      return false;
+    }
+    var ok = await runAction('正在快速刷新…', async function () {
+      var profile = await state.repository.refreshFast();
+      await afterProfileChanged('快速刷新已完成');
       await notifyCard();
-      setStatus('正在准备曲绘与玻璃纹理…');
-      var prepared = await prepareAssets(profile);
-      if (prepared.warnings.length) showNotice('素材加载失败：' + prepared.warnings.join('；'));
-      await afterProfileChanged('公开资料已刷新');
-      await saveAndNotifySaved('公开资料已刷新', '公开资料已刷新，背屏通知失败');
+      setStatus('快速刷新已完成');
+      prepareAssetsInBackground(profile, '快速刷新已完成', { covers: false });
     });
     return ok;
   }
 
   async function refreshFull(qr) {
-    return runAction('正在查询完整资料…', async function () {
-      var profile = await state.repository.refreshFull(qr);
-      await afterProfileChanged('完整资料已保存，正在准备素材…');
+    return runAction('正在等待人机验证…', async function () {
+      var turnstileToken = await acquireTurnstile();
+      setStatus('正在查询完整资料…');
+      var profile = await state.repository.refreshFull(qr, turnstileToken);
+      await afterProfileChanged('完整资料已保存');
       await notifyCard();
-      // 付费结果已经保存；素材失败只提示，不会再次发起付费查询。
-      var prepared = await prepareAssets(profile);
-      state.images = prepared.images;
-      renderPreview();
-      if (prepared.warnings.length) {
-        showNotice('素材加载失败：' + prepared.warnings.join('；'));
-      } else {
-        showNotice('');
-      }
       var titleMissing = profile.titleId > 0 && !profile.title;
-      await saveAndNotifySaved(
-        titleMissing ? '完整资料已更新，称号文字获取失败' : '完整资料已更新',
-        '完整资料已保存，背屏通知失败'
-      );
-    });
-  }
-
-  async function checkIn() {
-    return runAction('正在签到…', async function () {
-      var message = await state.repository.checkIn();
-      setStatus(message);
+      var doneMessage = titleMissing ? '完整资料已更新，称号文字获取失败' : '完整资料已更新';
+      setStatus(doneMessage);
+      prepareAssetsInBackground(profile, doneMessage);
     });
   }
 
   /**
-   * 只重试动态素材：调用 prepareImages，绝不重新发起消耗 Token 的完整查询。
+   * 只重试动态素材：调用 prepareImages，绝不重新发起完整资料查询。
    */
   async function retryAssets() {
     if (!state.repository || !state.profile) return false;
-    return runAction('正在重试图片素材…', async function () {
-      await afterProfileChanged('正在读取素材缓存…');
-      await notifyCard();
-      var prepared = await prepareAssets(state.profile);
-      state.images = prepared.images;
-      renderPreview();
-      if (prepared.warnings.length) {
-        showNotice('素材加载失败：' + prepared.warnings.join('；'));
-        await saveAndNotifySaved('素材已部分更新', '素材已部分保存，背屏通知失败');
-        return;
-      }
-      showNotice('');
-      await saveAndNotifySaved('素材已更新', '素材已更新，背屏通知失败');
-    });
-  }
-
-  async function saveSettings() {
-    if (state.busy || !state.repository) return false;
-    var input = {
-      publicQq: dom.setQq ? dom.setQq.value : '',
-      gatewayToken: dom.setToken ? dom.setToken.value : ''
-    };
-    var ok = await runAction('正在保存设置…', async function () {
-      var saved = await state.repository.saveSettings(input);
-      state.settings = saved;
-      fillSettingsForm(saved);
-      state.profile = await state.repository.getProfile();
-      state.images = await state.repository.getImages(state.profile);
-      renderFacts();
-      renderPreview();
-      await saveAndNotifySaved('设置已保存', '设置已保存，背屏通知失败');
-    });
-    return ok;
+    showError('');
+    await afterProfileChanged('正在读取素材缓存…');
+    await notifyCard();
+    prepareAssetsInBackground(state.profile, '素材已更新');
+    return true;
   }
 
   function openFullPanel() {
@@ -385,29 +569,74 @@
     await refreshFull(qr);
   }
 
+  /**
+   * 绑定只提交一次。二维码先复制到局部变量并立即清空输入框，
+   * 随后只把共享层解析结果交给 bindFast，不写入 state、设置、日志或快照。
+   */
+  async function confirmBind() {
+    if (state.busy || !state.repository) return false;
+    var qr = dom.fastQr ? dom.fastQr.value : '';
+    if (dom.fastQr) dom.fastQr.value = '';
+    var parsed;
+    try {
+      parsed = api.parseOfficialQr(qr);
+    } catch (error) {
+      showError(errorText(error));
+      return false;
+    }
+    return runAction('正在等待人机验证…', async function () {
+      var turnstileToken = await acquireTurnstile();
+      setStatus('正在绑定账号…');
+      await state.repository.bindFast(parsed, turnstileToken);
+      var settings = await state.repository.getSettings();
+      if (!boundAccountId(settings)) throw new Error('绑定未保存本机账号');
+      state.rebinding = false;
+      fillSettingsForm(settings);
+      state.profile = await state.repository.getProfile();
+      state.images = await state.repository.getImages(state.profile);
+      renderFacts();
+      renderPreview();
+      await notifyCard();
+      setStatus('账号已绑定，完整资料已更新');
+      prepareAssetsInBackground(state.profile, '账号已绑定，完整资料已更新');
+    });
+  }
+
   /** storage 没有变更通知：回到页面时重读缓存（不轮询、不下载大图）。 */
   async function refreshFromCacheOnReturn() {
     if (!state.repository || state.busy) return;
     try {
       await loadFromCache();
-      setStatus('资料已加载');
+      if (!state.assetBusy && state.status === '加载中…') setStatus('资料已加载');
     } catch (error) {
       showError(errorText(error));
     }
   }
 
   function bindEvents() {
-    if (dom.refreshPublic) dom.refreshPublic.addEventListener('click', function () { refreshPublic(); });
+    if (dom.refreshFast) dom.refreshFast.addEventListener('click', function () { refreshFast(); });
     if (dom.openFull) dom.openFull.addEventListener('click', openFullPanel);
     if (dom.fullCancel) dom.fullCancel.addEventListener('click', closeFullPanel);
     if (dom.fullConfirm) dom.fullConfirm.addEventListener('click', function () { confirmFull(); });
-    if (dom.checkIn) dom.checkIn.addEventListener('click', function () { checkIn(); });
     if (dom.retryAssets) dom.retryAssets.addEventListener('click', function () { retryAssets(); });
-    if (dom.save) dom.save.addEventListener('click', function () { saveSettings(); });
+    if (dom.bindFast) dom.bindFast.addEventListener('click', function () { confirmBind(); });
+    if (dom.rebindFast) dom.rebindFast.addEventListener('click', beginRebind);
+    if (dom.turnstileCancel) dom.turnstileCancel.addEventListener('click', function () {
+      if (pendingTurnstile) pendingTurnstile.cancel();
+    });
     if (dom.fullQr) {
       dom.fullQr.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') confirmFull();
       });
+    }
+    if (dom.fastQr) {
+      dom.fastQr.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') confirmBind();
+      });
+      dom.fastQr.addEventListener('focus', function () { guardQrInput(dom.fastQr); });
+    }
+    if (dom.fullQr) {
+      dom.fullQr.addEventListener('focus', function () { guardQrInput(dom.fullQr); });
     }
     window.addEventListener('focus', function () { refreshFromCacheOnReturn(); });
     document.addEventListener('visibilitychange', function () {
@@ -435,6 +664,7 @@
     state.profile = api.emptyProfile();
     renderFacts();
     renderPreview();
+    renderBindState();
     if (!bridge || !bridge.module || !bridge.config || !bridge.storage) {
       showBridgeRequired();
       return;
@@ -449,8 +679,13 @@
     setControlsEnabled();
     (async function () {
       try {
+        var acknowledged = await bridge.storage.get('qrNoticeAcknowledged');
+        state.qrNoticeAcknowledged = acknowledged === true;
         await loadFromCache();
         setStatus('资料已加载');
+        if (state.repository && typeof state.repository.ensureCatalog === 'function') {
+          state.repository.ensureCatalog().catch(function () { /* 曲目缓存稍后重试 */ });
+        }
       } catch (error) {
         showError(errorText(error));
         setStatus('资料加载失败');

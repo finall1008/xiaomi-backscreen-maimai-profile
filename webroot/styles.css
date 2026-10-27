@@ -265,6 +265,68 @@ body {
   flex: 0 0 auto;
 }
 
+.turnstile-frame {
+  display: block;
+  width: 100%;
+  min-height: 320px;
+  margin: 0 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #f5f3f7;
+}
+
+.disclaimer {
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.notice-red {
+  color: #c62828;
+  font-weight: 700;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(20, 16, 30, .48);
+}
+
+.modal-backdrop[hidden] {
+  display: none;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 560px;
+  max-height: calc(100% - 40px);
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 20px;
+  border-radius: 18px;
+  background: var(--card-bg, #fff);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .24);
+}
+
+.notice-copy {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.qr-notice-check {
+  justify-content: flex-start;
+  margin-bottom: 16px;
+}
+
+.qr-notice-check input {
+  margin-right: 8px;
+}
+
 .links {
   margin: 0;
   padding-left: 18px;

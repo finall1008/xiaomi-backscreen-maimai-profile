@@ -4,25 +4,31 @@
  * 舞萌背屏卡片模块 · 共享资料服务。
  *
  * 设置页（webroot）、背屏卡片（card）与后台（background）共用同一套业务规则：配置、业务存储、
- * 公开/完整资料查询、签到和动态图片缓存。经典脚本 IIFE，浏览器与背屏宿主
+ * 快速刷新/完整资料查询、Turnstile 绑定和动态图片缓存。经典脚本 IIFE，浏览器与背屏宿主
  * 通过 globalThis.MaiProfile 访问；Node 下可 require 用于测试。
  *
  * 数据分布（与模块开发指南一致）：
- *   config.settings  -> { publicQq }  三端可读，随配置通知
- *   storage.gatewayToken -> 网关令牌，独立键；只有设置页会读取
- *   storage.profile  -> 玩家资料 + account（所属 QQ）
+ *   config.settings  -> { accountId } 三端可读；仅用于本机缓存归属，不是游戏 UserID
+ *   storage.ratingToken -> 自建 API 签发的 bearer token，独立键
+ *   storage.profile  -> 玩家资料 + account（所属本机绑定）
  *   files cache/images/<kind>-<id>.txt -> 逐张 Data URL 文本（<= 512 KiB 读取限制）
  */
 (function (global) {
   'use strict';
 
   var CONFIG_KEY = 'settings';
-  var TOKEN_KEY = 'gatewayToken';
+  var TOKEN_KEY = 'ratingToken';
   var PROFILE_KEY = 'profile';
   var IMAGE_CACHE_DIR = 'cache/images';
+  var CATALOG_CACHE_PATH = 'cache/catalog-slim.json';
+  var CATALOG_CACHE_DIR = 'cache/catalog';
+  var CATALOG_SHARDS = 8;
 
-  var PUBLIC_API = 'https://net.wmc.pub/api/player/';
-  var API_BASE = 'https://api.wmc.pub';
+  var API_BASE = 'https://wmapi.cloud.finall1008.top:7999';
+  var CHALLENGE_URL = API_BASE + '/challenge';
+  var CATALOG_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
+  var DX_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
+  var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, 're:master': 4 };
   var TROPHY_API = 'https://maimai.lxns.net/api/v0/maimai/trophy/';
   var ASSET_BASE = 'https://assets2.lxns.net/maimai/';
   var RANK_BASE = 'https://maimai.lxns.net/assets/maimai/';
@@ -123,7 +129,7 @@
     };
   }
 
-  // The public GET /api/player/{qq} returns top-level b35 and b15 arrays.
+  // Rating 接口只提供 musicId/level/achievement，标题、难度、定数由 DXRating dxdata 补齐。
   function normalizeScores(value, limit) {
     if (!Array.isArray(value)) return [];
     return value.slice(0, limit).filter(function (s) {
@@ -131,8 +137,11 @@
     }).map(function (s) {
       return { song_id: toInt(s.song_id, 0), title: toText(s.title, ''), type: toText(s.type, 'DX'),
         level_index: toInt(s.level_index, 0), level: toText(s.level, ''), ds: Number(s.ds) || 0,
-        achievements: Number(s.achievements) || 0, dxScore: toInt(s.dxScore, 0), ra: toInt(s.ra, 0),
-        rate: toText(s.rate, ''), fc: toText(s.fc, ''), fs: toText(s.fs, '') };
+        achievements: Number(s.achievements) || 0, dxScore: s.dxScore === undefined || s.dxScore === null ? null : toInt(s.dxScore, 0),
+        ra: s.ra === undefined || s.ra === null ? null : toInt(s.ra, 0),
+        rate: toText(s.rate, ''), fc: toText(s.fc, ''), fs: toText(s.fs, ''),
+        coverUrl: toText(s.coverUrl, ''), artist: toText(s.artist, ''),
+        maxDx: Array.isArray(s.maxDx) ? s.maxDx : [] };
     });
   }
 
@@ -162,16 +171,30 @@
 
   function normalizeSettings(value) {
     var raw = value && typeof value === 'object' ? value : {};
-    return { publicQq: toText(raw.publicQq, '') };
+    var accountId = toText(raw.accountId, '').trim();
+    return { accountId: accountId };
   }
 
-  /** 与旧 App 的 QQ 输入规则一致：空或全数字。 */
-  function normalizeQq(value) {
-    return toText(value, '').trim();
+  /** 本机缓存归属；不是游戏 UserID，也不参与任何上游请求。 */
+  function newAccountId() {
+    return 'acct-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
   }
 
-  function validateQq(qq) {
-    if (qq !== '' && !/^[0-9]+$/.test(qq)) throw new Error('请输入正确的 QQ 号');
+  function gradeFor(achievement) {
+    if (achievement >= 100.5) return 'sssp';
+    if (achievement >= 100) return 'sss';
+    if (achievement >= 99.5) return 'ssp';
+    if (achievement >= 99) return 'ss';
+    if (achievement >= 98) return 'sp';
+    if (achievement >= 97) return 's';
+    if (achievement >= 94) return 'aaa';
+    if (achievement >= 90) return 'aa';
+    if (achievement >= 80) return 'a';
+    if (achievement >= 75) return 'bbb';
+    if (achievement >= 70) return 'bb';
+    if (achievement >= 60) return 'b';
+    if (achievement >= 50) return 'c';
+    return 'd';
   }
 
   /**
@@ -190,14 +213,21 @@
     return raw;
   }
 
-  /** 合并公开摘要；成绩数组由 refreshPublic 单独归一化，装饰字段全部保留。 */
-  function mergePublicProfile(previous, name, rating, playCount, updatedAt) {
-    var merged = normalizeProfile(previous);
-    merged.name = toText(name, merged.name);
-    merged.rating = toInt(rating, merged.rating);
-    merged.playCount = toInt(playCount, merged.playCount);
-    merged.publicUpdatedAt = toInt(updatedAt, 0);
-    return merged;
+  /**
+   * 官方图片 URL / 原始 SGWCMAID -> 标准 64 位请求值。
+   * 服务端仍按原协议取末 64 位，因此这里不把二维码写入任何持久化存储。
+   */
+  function standardQrCode(input) {
+    var parsed = parseOfficialQr(input);
+    var token = '';
+    if (/^SGWCMAID[A-Za-z0-9]+$/.test(parsed) && parsed.length === 84) {
+      token = parsed.slice(-64);
+    } else if (/^https?:\/\//i.test(parsed)) {
+      var matched = parsed.match(/MAID.{0,76}/);
+      if (matched && matched[0].length >= 64) token = matched[0].slice(-64);
+    }
+    if (token.length !== 64) throw new Error('不支持的二维码格式');
+    return token;
   }
 
   function apiMessage(body) {
@@ -210,6 +240,9 @@
     }
     if (!parsed || typeof parsed !== 'object') return '';
     var message = toText(parsed.msg, '') || toText(parsed.message, '') || toText(parsed.returnMessage, '');
+    if (message === '' && parsed.error && typeof parsed.error === 'object') {
+      message = toText(parsed.error.message, '') || toText(parsed.error.code, '');
+    }
     return message.trim();
   }
 
@@ -270,32 +303,33 @@
       }
     }
 
-    function authHeaders(token) {
+    function selfHeaders(turnstileToken) {
       var headers = { Accept: 'application/json' };
-      if (token) {
+      if (turnstileToken !== undefined && turnstileToken !== null && turnstileToken !== '') {
         headers['Content-Type'] = 'application/json';
-        headers.Authorization = 'Bearer ' + token;
+        headers['CF-Turnstile-Response'] = String(turnstileToken);
       }
       return headers;
     }
 
-    /** config.settings：三端共享，不含令牌。 */
+    /** config.settings：三端共享，只保存本机缓存归属。 */
     async function getCardSettings() {
       var raw = await bridge.config.get(CONFIG_KEY);
       return normalizeSettings(raw);
     }
 
-    /** 设置页专用：在卡片设置上补网关令牌。 */
+    /** 兼容设置页旧调用名；不再读取网关令牌。 */
     async function getSettings() {
-      var settings = await getCardSettings();
-      var token = await bridge.storage.get(TOKEN_KEY);
-      settings.gatewayToken = toText(token, '');
-      return settings;
+      return getCardSettings();
     }
 
     async function readToken() {
       var token = await bridge.storage.get(TOKEN_KEY);
       return toText(token, '').trim();
+    }
+
+    async function writeToken(token) {
+      await bridge.storage.set(TOKEN_KEY, token);
     }
 
     async function readStoredProfile() {
@@ -309,110 +343,243 @@
     }
 
     /**
-     * 设置页保存。校验 QQ；换号时清掉旧账号资料（只清资料，不触发任何付费接口）。
+     * SGWCMAID + Turnstile -> /v1/userdata。二维码只用于当次请求，不写入存储。
+     * 成功后才返回 userData 和 ratingToken。
      */
-    async function saveSettings(settings) {
-      var input = settings && typeof settings === 'object' ? settings : {};
-      var qq = normalizeQq(input.publicQq);
-      validateQq(qq);
-      var token = toText(input.gatewayToken, '').trim();
-
-      var previous = await getCardSettings();
-      if (previous.publicQq !== qq) await bridge.storage.remove(PROFILE_KEY);
-      await bridge.config.set(CONFIG_KEY, {
-        publicQq: qq
+    async function requestUserData(qrInput, turnstileToken) {
+      var qrCode = standardQrCode(qrInput);
+      if (typeof turnstileToken !== 'string' || turnstileToken.trim() === '') {
+        throw new Error('请先完成人机验证');
+      }
+      var reply = await requestJson({
+        url: API_BASE + '/v1/userdata',
+        method: 'POST',
+        headers: selfHeaders(turnstileToken.trim()),
+        body: JSON.stringify({ sgwcmAimeId: qrCode }),
+        timeoutMs: FULL_TIMEOUT_MS
       });
-      await bridge.storage.set(TOKEN_KEY, token);
+      var user = reply && reply.userData;
+      var token = reply && reply.ratingToken;
+      if (!user || typeof user !== 'object') throw new Error('完整接口缺少 userData');
+      if (typeof token !== 'string' || token === '') throw new Error('完整接口缺少 ratingToken');
+      return { user: user, token: token };
+    }
 
-      return {
-        publicQq: qq,
-        gatewayToken: token
-      };
+    async function loadRating(token) {
+      var reply = await requestJson({
+        url: API_BASE + '/v1/rating',
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ratingToken: token }),
+        timeoutMs: 60000
+      });
+      var rating = reply && reply.userRating;
+      if (!rating || typeof rating !== 'object') throw new Error('rating 接口未返回 userRating');
+      return rating;
+    }
+
+    function catalogShard(id) {
+      var n = toInt(id, 0);
+      return ((n % CATALOG_SHARDS) + CATALOG_SHARDS) % CATALOG_SHARDS;
+    }
+
+    async function readCatalogCache(ids) {
+      var map = {};
+      try {
+        var legacy = await bridge.files.readText(CATALOG_CACHE_PATH);
+        var parsed = legacy ? JSON.parse(legacy) : null;
+        if (parsed && typeof parsed === 'object') map = parsed;
+      } catch (error) { /* 旧单文件缓存不存在。 */ }
+      var missing = (ids || []).filter(function (id) { return !map[String(id)]; });
+      var shards = {};
+      missing.forEach(function (id) { shards[catalogShard(id)] = true; });
+      if (!ids || !ids.length) {
+        for (var all = 0; all < CATALOG_SHARDS; all++) shards[all] = true;
+      }
+      var keys = Object.keys(shards).sort();
+      for (var i = 0; i < keys.length; i++) {
+        try {
+          var text = await bridge.files.readText(CATALOG_CACHE_DIR + '/' + keys[i] + '.json');
+          var part = text ? JSON.parse(text) : null;
+          if (part && typeof part === 'object') {
+            Object.keys(part).forEach(function (key) { map[key] = part[key]; });
+          }
+        } catch (error) { /* 分片尚未写入。 */ }
+      }
+      return map;
+    }
+
+    async function writeCatalogCache(map) {
+      var shards = {};
+      for (var i = 0; i < CATALOG_SHARDS; i++) shards[i] = {};
+      Object.keys(map).forEach(function (key) {
+        var shard = catalogShard(key);
+        shards[shard][key] = map[key];
+      });
+      try {
+        for (var s = 0; s < CATALOG_SHARDS; s++) {
+          await bridge.files.writeText(CATALOG_CACHE_DIR + '/' + s + '.json', JSON.stringify(shards[s]));
+        }
+        if (bridge.files.remove) await bridge.files.remove(CATALOG_CACHE_PATH).catch(function () {});
+      } catch (error) {
+        // 缓存失败不影响本次刷新；下次仍可从网络读取。
+      }
+    }
+
+    function ratingIds(rating) {
+      var ids = [];
+      ['ratingList', 'newRatingList'].forEach(function (key) {
+        var list = rating && rating[key];
+        if (!Array.isArray(list)) return;
+        list.forEach(function (item) {
+          var id = toInt(item && item.musicId, 0);
+          if (id > 0 && ids.indexOf(id) < 0) ids.push(id);
+        });
+      });
+      return ids;
+    }
+
+    function catalogMap(raw) {
+      var songs = Array.isArray(raw) ? raw : raw && Array.isArray(raw.songs) ? raw.songs : null;
+      if (!songs) throw new Error('曲目数据格式错误');
+      var map = {};
+      songs.forEach(function (song) {
+        if (!song || typeof song !== 'object') return;
+        if (!Array.isArray(song.sheets)) {
+          var legacyId = toInt(song.id, 0);
+          if (legacyId <= 0) return;
+          map[String(legacyId)] = {
+            title: toText(song.title, ''),
+            type: toText(song.type, 'DX'),
+            level: Array.isArray(song.level) ? song.level : [],
+            ds: Array.isArray(song.ds) ? song.ds : [],
+            maxDx: Array.isArray(song.maxDx) ? song.maxDx : [],
+            artist: toText(song.artist, ''),
+            coverUrl: toText(song.coverUrl, '')
+          };
+          return;
+        }
+        var coverUrl = song.imageName ? DX_COVER_BASE + song.imageName + '.jpg' : '';
+        var groups = {};
+        song.sheets.forEach(function (sheet) {
+          var id = toInt(sheet && sheet.internalId, 0);
+          var index = DIFFICULTY_INDEX[toText(sheet && sheet.difficulty, '').toLowerCase()];
+          if (id <= 0 || index === undefined) return;
+          var key = String(id);
+          var entry = groups[key];
+          if (!entry) {
+            entry = groups[key] = {
+              title: toText(song.title, ''),
+              type: toText(sheet.type, 'DX').toUpperCase(),
+              level: [],
+              ds: [],
+              maxDx: [],
+              artist: toText(song.artist, ''),
+              coverUrl: coverUrl
+            };
+          }
+          entry.level[index] = toText(sheet.level, '');
+          entry.ds[index] = Number(sheet.internalLevelValue) || 0;
+          entry.maxDx[index] = sheet.noteCounts && isFinite(Number(sheet.noteCounts.total))
+            ? Number(sheet.noteCounts.total) * 3 : 0;
+        });
+        Object.keys(groups).forEach(function (id) { map[id] = groups[id]; });
+      });
+      return map;
+    }
+
+    function filterCatalog(map, ids) {
+      if (!ids || !ids.length) return map;
+      var filtered = {};
+      ids.forEach(function (id) {
+        var key = String(id);
+        if (map[key]) filtered[key] = map[key];
+      });
+      return filtered;
+    }
+
+    function coversIds(map, ids) {
+      if (!map || !ids) return true;
+      return ids.every(function (id) {
+        var entry = map[String(id)];
+        // 旧版 50 首缓存没有 maxDx；升级后强制重新拉全量数据。
+        return !!entry && Array.isArray(entry.maxDx) && entry.maxDx.length > 0;
+      });
     }
 
     /**
-     * 当前资料：完整默认字段 + account（所属 QQ）。
-     * 缓存所属 QQ 与当前设置不一致时返回空资料，避免拼接两位玩家的数据。
+     * DXRating 的完整 dxdata 约 4.2MB，卡片桥单次结果 700KB 级就会丢失/截断；
+     * 设置页 WebView 可以接收完整库。缓存全部曲目的精简条目并按 ID 分片，
+     * 这样 B50 换歌后仍能按当前 ID 读取对应分片，不会只缓存旧 50 首。
      */
-    async function getProfile() {
-      var settings = await getCardSettings();
-      var stored = await readStoredProfile();
-      if (!stored) {
-        var blank = emptyProfile();
-        blank.account = settings.publicQq;
-        return blank;
+    async function loadCatalog(forceRefresh, neededIds) {
+      var cached = await readCatalogCache(neededIds);
+      if (!forceRefresh) {
+        if (cached && coversIds(cached, neededIds)) return cached;
+        throw new Error('曲目缓存未准备或缺新曲，请先在主屏刷新完整资料');
       }
-      if (stored.account !== settings.publicQq) {
-        var mismatched = emptyProfile();
-        mismatched.account = settings.publicQq;
-        return mismatched;
+      try {
+        var catalog = await requestJson({
+          url: CATALOG_URL,
+          headers: { Accept: 'application/json' },
+          timeoutMs: 60000
+        });
+        var full = catalogMap(catalog);
+        await writeCatalogCache(full);
+        return filterCatalog(full, neededIds);
+      } catch (error) {
+        if (cached && coversIds(cached, neededIds)) return cached;
+        throw error;
       }
-      return stored;
     }
 
-    async function ensureAccount(qq) {
-      if ((await getCardSettings()).publicQq !== qq) {
-        throw fail('账号已切换', { code: 'ACCOUNT_CHANGED' });
-      }
+    function scoreFromRating(item, catalog) {
+      if (!item || typeof item !== 'object') return null;
+      var songId = toInt(item.musicId, 0);
+      var levelIndex = toInt(item.level, -1);
+      var rawAchievement = Number(item.achievement);
+      var song = catalog[String(songId)];
+      if (songId <= 0 || levelIndex < 0 || levelIndex > 4 || !song || !isFinite(rawAchievement)) return null;
+      var achievement = rawAchievement / 10000;
+      return {
+        song_id: songId,
+        title: song.title,
+        type: song.type,
+        level_index: levelIndex,
+        level: toText(song.level[levelIndex], ''),
+        ds: Number(song.ds[levelIndex]) || 0,
+        achievements: achievement,
+        dxScore: null,
+        ra: null,
+        rate: gradeFor(achievement),
+        fc: '',
+        fs: '',
+        coverUrl: toText(song.coverUrl, ''),
+        artist: toText(song.artist, ''),
+        maxDx: Array.isArray(song.maxDx) ? song.maxDx : []
+      };
     }
 
-    async function refreshPublic() {
-      // 免费刷新不读取网关令牌，卡片端也可以直接调用。
-      var settings = await getCardSettings();
-      var qq = settings.publicQq;
-      if (qq === '') throw new Error('请先保存公开 API 的 QQ 号');
-      var data = await requestJson({
-        url: PUBLIC_API + encodeURIComponent(qq),
-        headers: { Accept: 'application/json' }
-      });
-      if (!data || typeof data !== 'object' || data.nickname === undefined || data.rating === undefined) {
-        throw new Error('公开接口未返回玩家资料');
-      }
-      var previous = await getProfile();
-      var next = mergePublicProfile(
-        previous,
-        data.nickname,
-        toInt(data.rating, previous.rating),
-        data.play_count === undefined ? previous.playCount : toInt(data.play_count, previous.playCount),
-        now()
-      );
-      next.account = qq;
-      if (Array.isArray(data.b35)) next.b35 = normalizeScores(data.b35, 35);
-      if (Array.isArray(data.b15)) next.b15 = normalizeScores(data.b15, 15);
-      await ensureAccount(qq);
-      await writeProfile(next);
+    function ratingScores(value, limit, catalog) {
+      if (!Array.isArray(value)) return [];
+      return normalizeScores(value.map(function (item) { return scoreFromRating(item, catalog); }).filter(Boolean), limit);
+    }
+
+    function applyRating(profile, rating, catalog) {
+      var next = normalizeProfile(profile);
+      next.b35 = ratingScores(rating.ratingList, 35, catalog);
+      next.b15 = ratingScores(rating.newRatingList, 15, catalog);
+      var ratingValue = toInt(rating.rating, 0);
+      if (ratingValue > 0) next.rating = ratingValue;
       return next;
     }
 
-    /** 完整资料查询：仅在用户确认后调用，成功消耗 2 Token，单次请求且不自动重试。 */
-    async function refreshFull(qrInput) {
-      var settings = await getCardSettings();
-      var token = await readToken();
-      if (token === '') throw new Error('请先保存 AWMC 网关令牌');
-      var qr = parseOfficialQr(qrInput);
-      var reply = await requestJson({
-        url: API_BASE + '/v1/user/data',
-        method: 'POST',
-        headers: authHeaders(token),
-        body: JSON.stringify({ qrcode: qr }),
-        timeoutMs: FULL_TIMEOUT_MS
-      });
-      if (toInt(reply.returnCode, -1) !== 1) {
-        throw new Error('完整资料查询失败：' + (toText(reply.returnMessage, '') || toText(reply.msg, '') || '未知错误'));
-      }
-      var business = reply.businessData && typeof reply.businessData === 'object'
-        ? reply.businessData
-        : parseNestedJson(reply.returnMessage);
-      if (!business) throw new Error('完整接口未返回资料');
-      var user = business.userData;
-      if (!user || typeof user !== 'object') throw new Error('完整接口缺少 userData');
-
-      var previous = await getProfile();
+    async function resolveTitle(previous, user) {
       var titleId = toInt(user.titleId, 0);
       var title = previous.titleId === titleId ? previous.title : '';
       var titleColor = previous.titleId === titleId ? previous.titleColor : 'normal';
       if (titleId > 0) {
-        // 称号元数据失败不影响资料本身，也不重做付费查询。
+        // 称号元数据失败不影响资料本身。
         try {
           var trophy = await requestJson({ url: TROPHY_API + titleId, headers: { Accept: 'application/json' } });
           if (trophy && trophy.name !== undefined) {
@@ -420,47 +587,121 @@
             titleColor = toText(trophy.color, 'normal').toLowerCase() || 'normal';
           }
         } catch (error) {
-          /* 忽略：保留已有称号文字 */
+          /* 保留已有称号文字 */
         }
       }
+      return { titleId: titleId, title: title, titleColor: titleColor };
+    }
 
-      await ensureAccount(settings.publicQq);
+    async function buildFullProfile(previous, user, accountId, rating, catalog) {
+      var title = await resolveTitle(previous, user);
       var next = normalizeProfile(previous);
-      next.account = settings.publicQq;
+      next.account = accountId;
       next.name = user.userName === undefined ? previous.name : toText(user.userName, previous.name);
       next.rating = user.playerRating === undefined ? previous.rating : toInt(user.playerRating, previous.rating);
       next.playCount = user.playCount === undefined ? previous.playCount : toInt(user.playCount, previous.playCount);
       next.iconId = toInt(user.iconId, 0);
       next.plateId = toInt(user.plateId, 0);
       next.frameId = toInt(user.frameId, 0);
-      next.titleId = titleId;
-      next.title = title;
-      next.titleColor = titleColor;
+      next.titleId = title.titleId;
+      next.title = title.title;
+      next.titleColor = title.titleColor;
       next.courseRank = toInt(user.courseRank, 0);
       next.classRank = toInt(user.classRank, 0);
       next.fullUpdatedAt = now();
-      // 先落盘资料，再准备素材；素材失败不会丢掉这次付费结果。
+      if (rating && catalog) next = applyRating(next, rating, catalog);
+      return next;
+    }
+
+    /**
+     * 重新绑定：成功后才替换绑定和缓存。二维码与 Turnstile token 都不落盘。
+     * accountId 只是本机缓存归属，不包含游戏 UserID。
+     */
+    async function bindFast(qrInput, turnstileToken) {
+      var fetched = await requestUserData(qrInput, turnstileToken);
+      var accountId = newAccountId();
+      var rating = null, catalog = null;
+      try {
+        rating = await loadRating(fetched.token);
+        catalog = await loadCatalog(true, ratingIds(rating));
+      } catch (error) {
+        rating = null;
+        catalog = null;
+      }
+      var profile = await buildFullProfile(emptyProfile(), fetched.user, accountId, rating, catalog);
+      await bridge.config.set(CONFIG_KEY, { accountId: accountId });
+      await writeToken(fetched.token);
+      await writeProfile(profile);
+      return { accountId: accountId };
+    }
+
+    /** 当前资料：缓存所属本机绑定与当前配置不一致时返回空资料。 */
+    async function getProfile() {
+      var settings = await getCardSettings();
+      var stored = await readStoredProfile();
+      if (!stored) {
+        var blank = emptyProfile();
+        blank.account = settings.accountId;
+        return blank;
+      }
+      if (stored.account !== settings.accountId) {
+        var mismatched = emptyProfile();
+        mismatched.account = settings.accountId;
+        return mismatched;
+      }
+      return stored;
+    }
+
+    async function ensureAccount(accountId) {
+      if ((await getCardSettings()).accountId !== accountId) {
+        throw fail('账号已切换', { code: 'ACCOUNT_CHANGED' });
+      }
+    }
+
+    /** 用已保存的 ratingToken 刷新 B35/B15；不读取二维码，不再要 Turnstile。 */
+    async function refreshFast() {
+      var settings = await getCardSettings();
+      var accountId = settings.accountId;
+      if (accountId === '') throw new Error('请先在主屏绑定账号');
+      var token = await readToken();
+      if (token === '') throw new Error('登录凭据不存在，请重新绑定账号');
+      var rating;
+      try {
+        rating = await loadRating(token);
+      } catch (error) {
+        if (error && error.status === 401) throw new Error('登录凭据已失效，请重新绑定账号');
+        throw error;
+      }
+      var catalog = await loadCatalog(false, ratingIds(rating));
+      var previous = await getProfile();
+      var next = applyRating(previous, rating, catalog);
+      next.account = accountId;
+      next.publicUpdatedAt = now();
+      await ensureAccount(accountId);
       await writeProfile(next);
       return next;
     }
 
-    async function checkIn() {
-      var token = await readToken();
-      if (token === '') throw new Error('请先保存 AWMC 网关令牌');
+    /** 完整资料：需要二维码 + Turnstile；成功后替换资料并保存新的 ratingToken。 */
+    async function refreshFull(qrInput, turnstileToken) {
+      var settings = await getCardSettings();
+      var accountId = settings.accountId;
+      if (accountId === '') throw new Error('请先绑定账号');
+      var previous = await getProfile();
+      var fetched = await requestUserData(qrInput, turnstileToken);
+      var rating = null, catalog = null;
       try {
-        var data = await requestJson({
-          url: API_BASE + '/checkin',
-          method: 'POST',
-          headers: authHeaders(token)
-        });
-        var message = toText(data && data.msg, '').trim();
-        return message === '' ? '签到成功' : message;
+        rating = await loadRating(fetched.token);
+        catalog = await loadCatalog(true, ratingIds(rating));
       } catch (error) {
-        if (error && error.status === 400 && String(error.apiMessage || '').trim().toLowerCase() === 'already checked in today') {
-          return '今日已签到';
-        }
-        throw error;
+        rating = null;
+        catalog = null;
       }
+      var next = await buildFullProfile(previous, fetched.user, accountId, rating, catalog);
+      await ensureAccount(accountId);
+      await writeToken(fetched.token);
+      await writeProfile(next);
+      return next;
     }
 
     async function readCachedImage(path) {
@@ -547,12 +788,19 @@
           continue;
         }
         try {
-          var response = await request({
-            url: imageUrl(kind, id),
-            method: 'GET',
-            headers: { Accept: 'image/*' },
-            responseType: 'base64'
-          });
+          var response = null;
+          for (var attempt = 0; attempt < 3; attempt++) {
+            response = await request({
+              url: imageUrl(kind, id),
+              method: 'GET',
+              headers: { Accept: 'image/*' },
+              responseType: 'base64',
+              timeoutMs: 10000
+            });
+            if (response && response.status >= 200 && response.status < 300) break;
+            if (!response || response.status < 500 || attempt === 2) break;
+            await new Promise(function (resolve) { setTimeout(resolve, 400 * (attempt + 1)); });
+          }
           if (!response || typeof response.status !== 'number' || response.status < 200 || response.status >= 300) {
             throw new Error('素材下载失败（HTTP ' + ((response && response.status) || '未知') + '）');
           }
@@ -584,15 +832,26 @@
     return {
       getCardSettings: getCardSettings,
       getSettings: getSettings,
-      saveSettings: saveSettings,
       getProfile: getProfile,
-      refreshPublic: refreshPublic,
+      bindFast: bindFast,
+      refreshFast: refreshFast,
       refreshFull: refreshFull,
-      checkIn: checkIn,
       getImages: getImages,
       getSnapshotImages: function (profile) { return readProfileImages(profile, SNAPSHOT_IMAGE_KINDS); },
       getCover: function (songId) { return readCachedImage(cachePath('cover', songId)); },
-      prepareImages: prepareImages
+      prepareImages: prepareImages,
+      ensureCatalog: async function () {
+        var profile = await getProfile();
+        var ids = [];
+        profile.b35.concat(profile.b15).forEach(function (score) {
+          var id = toInt(score && score.song_id, 0);
+          if (id > 0 && ids.indexOf(id) < 0) ids.push(id);
+        });
+        if (!ids.length) return null;
+        var cached = await readCatalogCache(ids);
+        if (cached && coversIds(cached, ids)) return cached;
+        return loadCatalog(true, ids);
+      }
     };
   }
 
@@ -603,8 +862,8 @@
     normalizeSettings: normalizeSettings,
     normalizePage: normalizePage,
     snapshotImages: snapshotImages,
-    mergePublicProfile: mergePublicProfile,
     parseOfficialQr: parseOfficialQr,
+    standardQrCode: standardQrCode,
     imageUrl: imageUrl,
     cachePath: cachePath,
     configKey: CONFIG_KEY,
@@ -615,7 +874,9 @@
     imageSpecs: IMAGE_SPECS,
     imageIdFields: IMAGE_ID_FIELDS,
     fullTimeoutMs: FULL_TIMEOUT_MS,
-    maxCacheBytes: MAX_CACHE_BYTES
+    maxCacheBytes: MAX_CACHE_BYTES,
+    apiBase: API_BASE,
+    challengeUrl: CHALLENGE_URL
   };
 
   global.MaiProfile = api;
@@ -632,8 +893,8 @@
 async function refresh() {
   var repository = globalThis.MaiProfile.createRepository(globalThis.bridge);
   var settings = await repository.getCardSettings();
-  if (!settings.publicQq) return;
-  await repository.refreshPublic();
+  if (!settings.accountId) return;
+  await repository.refreshFast();
   var profile = await repository.getProfile();
   var images = globalThis.MaiProfile.snapshotImages(await repository.getImages(profile));
   var page = globalThis.MaiProfile.normalizePage(await globalThis.bridge.storage.get('cardPage'));

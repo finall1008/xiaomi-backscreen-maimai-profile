@@ -23,17 +23,32 @@
     <dl class="facts">
       <div class="fact"><dt>昵称</dt><dd id="fact-name">—</dd></div>
       <div class="fact"><dt>称号</dt><dd id="fact-title">—</dd></div>
-      <div class="fact"><dt>公开资料</dt><dd id="fact-public">尚未更新</dd></div>
+      <div class="fact"><dt>快速刷新</dt><dd id="fact-fast">尚未更新</dd></div>
       <div class="fact"><dt>完整资料</dt><dd id="fact-full">尚未更新</dd></div>
     </dl>
+  </section>
+
+  <section class="card" id="fast-panel">
+    <div class="card-head"><h2>账号绑定</h2></div>
+    <p id="fast-unbound" class="status">尚未绑定账号。请粘贴一次性二维码或支持的官方图片地址；提交时会要求完成人机验证。绑定后只保存本机凭据，不保存游戏 UserID。</p>
+    <p id="fast-user" class="status" hidden></p>
+    <div id="fast-qr-field">
+      <label class="field">
+        <span>一次性二维码或官方图片地址</span>
+        <input id="fast-qr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="SGWC… 或官方图片链接">
+      </label>
+    </div>
+    <div class="actions">
+      <button id="bind-fast" type="button" class="btn btn-primary">绑定账号</button>
+      <button id="rebind-fast" type="button" class="btn" hidden>重新绑定</button>
+    </div>
   </section>
 
   <section class="card">
     <div class="card-head"><h2>操作</h2></div>
     <div class="actions">
-      <button id="refresh-public" type="button" class="btn">刷新公开资料</button>
-      <button id="open-full" type="button" class="btn">更新完整资料 · 2 Token</button>
-      <button id="check-in" type="button" class="btn">每日签到</button>
+      <button id="refresh-fast" type="button" class="btn">快速刷新</button>
+      <button id="open-full" type="button" class="btn">更新完整资料</button>
       <button id="retry-assets" type="button" class="btn" hidden>重试图片素材</button>
     </div>
     <p id="status" class="status" role="status">加载中…</p>
@@ -47,31 +62,52 @@
       <span>二维码内容或网页地址</span>
       <input id="full-qr" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="SGWC… 或二维码链接">
     </label>
+    <p class="status">更新完整资料需要新的二维码，并完成 Cloudflare 人机验证。</p>
     <div class="actions">
       <button id="full-cancel" type="button" class="btn">取消</button>
-      <button id="full-confirm" type="button" class="btn btn-primary">确认更新 · 2 Token</button>
+      <button id="full-confirm" type="button" class="btn btn-primary">确认更新</button>
+    </div>
+  </section>
+
+  <section class="card" id="turnstile-panel" hidden>
+    <div class="card-head"><h2>人机验证</h2></div>
+    <p class="status">请在下框完成验证后继续。</p>
+    <iframe id="turnstile-frame" class="turnstile-frame" title="Cloudflare 人机验证"></iframe>
+    <div class="actions">
+      <button id="turnstile-cancel" type="button" class="btn">取消验证</button>
     </div>
   </section>
 
   <section class="card">
-    <div class="card-head"><h2>设置</h2></div>
-    <label class="field"><span>公开 QQ</span><input id="set-qq" type="text" inputmode="numeric" autocomplete="off" placeholder="QQ 号"></label>
-    <label class="field"><span>网关令牌</span><input id="set-token" type="password" autocomplete="off" spellcheck="false" placeholder="gw_…"></label>
-    <p class="status">自动刷新由卡片桥后台执行：在桥的「设置与关于」开启后台刷新，在模块详情调整间隔（默认 60 分钟）。卡片展示时不会自动联网，下拉仍可手动刷新。</p>
-    <div class="actions"><button id="save" type="button" class="btn btn-primary">保存</button></div>
+    <div class="card-head"><h2>说明</h2></div>
+    <p class="status disclaimer">本服务需要连接至华立科技 AIME 和标题服务器，且默认的通讯协议及相关混淆原理均来源于 Github 开源仓库，开发者未使用软件逆向等数据和工具对任何游戏文件进行分析。本服务可能存在未知的逻辑错误，可能会导致潜在的风险如数据丢失、系统崩溃等，由用户自行决定是否下载、使用本服务。本服务本身不提供任何侵入、修改、抓取其他应用内存及网络数据的功能，仅整合了各大开源项目提供的服务供用户自行选择，方便安全分析人员使用，减少用户的重复性劳动以及管理成本。用户只可使用本服务进行正规的学习研究或是经过合法授权的应用分析、测试等行为，若用户在使用该软件服务的过程中违背以上原则对第三方造成损失，一切责任由该用户自行承担。任何单位或个人因下载使用本服务而产生的任何意外、疏忽、合约毁坏、诽谤、版权或知识产权侵犯及其造成的损失（包括但不限于直接、间接、附带或衍生的损失等），开发者不承担任何法律责任。本服务禁止用于任何商业用途。你同意，不得将本服务及其相关服务或接口用于任何违反当地法律法规，或从事损害他人利益的行为。</p>
   </section>
 
   <section class="card">
     <div class="card-head"><h2>致谢与数据来源</h2></div>
     <ul class="links">
-      <li><a href="https://net.wmc.pub/" target="_blank" rel="noreferrer">AWMC NET.</a></li>
-      <li><a href="https://api.wmc.pub/" target="_blank" rel="noreferrer">AWMC API</a></li>
+      <li><a href="https://dxrating.net/" target="_blank" rel="noreferrer">DXRating（曲目与曲绘，CC BY-NC 4.0）</a></li>
       <li><a href="https://maimai.lxns.net/docs/api/maimai" target="_blank" rel="noreferrer">落雪公开资源</a></li>
       <li><a href="https://github.com/Yuri-YuzuChaN/maimaiDX" target="_blank" rel="noreferrer">maimaiDX</a></li>
       <li><a href="https://maimaidx.jp/" target="_blank" rel="noreferrer">官方 NET</a></li>
     </ul>
   </section>
 </main>
-<script src="main.js?v=1.1.3"></script>
+
+<div id="qr-notice" class="modal-backdrop" hidden>
+  <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="qr-notice-title">
+    <div class="card-head"><h2 id="qr-notice-title">使用提示</h2></div>
+    <p class="notice-copy">本模块将获取您的<span class="notice-red">舞萌DX二维码</span>，用于获取游玩数据；同时在请求途中会获取UserId。完成账号绑定后，UserId将会被<span class="notice-red">加密</span>保存在您的手机本地。我们不会<span class="notice-red">在您的手机之外保存</span>您的二维码和UserId（无论是否是加密的）。</p>
+    <label class="field-row qr-notice-check">
+      <input id="qr-notice-never" type="checkbox">
+      <span>下次不再提示</span>
+    </label>
+    <div class="actions">
+      <button id="qr-notice-cancel" type="button" class="btn">取消</button>
+      <button id="qr-notice-accept" type="button" class="btn btn-primary">同意并继续</button>
+    </div>
+  </section>
+</div>
+<script src="main.js?v=1.2.9"></script>
 </body>
 </html>

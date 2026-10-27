@@ -51,10 +51,10 @@
       busy = true;
       renderer.setRefreshState({ busy: true, message: '' });
       try {
-        await repository.refreshPublic();
+        await repository.refreshFast();
         if (dead) return;
         await loadCache();
-        message('公开资料已刷新');
+        message('快速刷新已完成');
       } catch (error) {
         if (!dead) message(error.message || '刷新失败');
       } finally {

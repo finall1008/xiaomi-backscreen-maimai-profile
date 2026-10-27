@@ -48,7 +48,7 @@
   async function read(bridge, path) {
     try { return await bridge.files.readText(path); } catch (_) { return ''; }
   }
-  async function prepare(profile, images, bridge, request, progress) {
+  async function prepare(profile, images, bridge, request, progress, deadline, options) {
     var warnings = [], api = root.MaiProfile;
     if (progress) progress('正在准备玻璃纹理…');
     // Exact prototype geometry; no filter/getImageData/offscreen Canvas on the rear host.
@@ -80,23 +80,15 @@
     var records = profile.b35.concat(profile.b15), ids = [];
     records.forEach(function (s) { if (ids.indexOf(s.song_id) < 0) ids.push(s.song_id); });
     if (!ids.length) return warnings;
+    function recordCover(songId) {
+      var found = records.filter(function (r) { return r.song_id === songId; })[0];
+      return found && found.coverUrl ? found.coverUrl : '';
+    }
     if (progress) progress('正在准备歌曲信息…');
     var info = {};
-    try { info = JSON.parse(await read(bridge, 'cache/song-info.json')) || {}; } catch (_) { /* First preparation. */ }
-    if (ids.some(function (id) { return !info[id]; })) {
-      try {
-        var response = await request({ url: 'https://net.wmc.pub/api/music_data', responseType: 'text' });
-        if (response.status !== 200) throw new Error('HTTP ' + response.status);
-        var catalog = JSON.parse(response.body);
-        catalog.forEach(function (song) {
-          var id = Number(song.id);
-          if (ids.indexOf(id) < 0) return;
-          info[id] = { artist: song.basic_info.artist, maxDx: song.charts.map(function (chart) {
-            return chart.notes.reduce(function (total, n) { return total + n; }, 0) * 3;
-          }) };
-        });
-      } catch (error) { warnings.push('歌曲信息：' + error.message); }
-    }
+    records.forEach(function (score) {
+      info[score.song_id] = { artist: score.artist || '', maxDx: Array.isArray(score.maxDx) ? score.maxDx : [] };
+    });
     var selectedInfo = {};
     ids.forEach(function (id) { if (info[id]) selectedInfo[id] = info[id]; });
     await bridge.files.writeText('cache/song-info.json', JSON.stringify(selectedInfo));
@@ -105,15 +97,42 @@
     var atlas = surface(atlasCell * columns, Math.ceil(ids.length / columns) * atlasCell);
     var atlasCtx = atlas.getContext('2d');
     var readyIds = ids.map(function () { return 0; });
+    var maxNewCovers = options && Number(options.maxNewCovers) > 0 ? Number(options.maxNewCovers) : 15;
+    var downloaded = 0;
+    var limitReported = false;
     for (var j = 0; j < ids.length; j++) {
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      if (deadline && Date.now() > deadline) {
+        warnings.push('素材准备超时，剩余曲绘已跳过');
+        break;
+      }
       if (progress) progress('正在准备曲绘 ' + (j + 1) + '/' + ids.length + '…');
       var id = ids[j], coverPath = api.cachePath('cover', id);
       try {
         var data = await read(bridge, coverPath), image;
         if (!data) {
-          var reply = await request({ url: 'https://net.wmc.pub/covers/' + id + '.png', responseType: 'base64' });
-          if (reply.status !== 200 || !reply.bodyBase64) throw new Error('HTTP ' + reply.status);
-          image = await decode('data:image/png;base64,' + reply.bodyBase64);
+          if (downloaded >= maxNewCovers) {
+            if (!limitReported) {
+              warnings.push('本次最多补 ' + maxNewCovers + ' 张曲绘，剩余可点「重试图片素材」继续');
+              limitReported = true;
+            }
+            continue;
+          }
+          downloaded++;
+          var coverUrl = recordCover(id);
+          if (!coverUrl) throw new Error('缺少曲绘地址');
+          var mime = /\.jpe?g(?:\?|$)/i.test(coverUrl) ? 'image/jpeg' : 'image/png';
+          // 曲绘 CDN 对连续大量请求会短暂返回 5xx，限速并有限重试。
+          await new Promise(function (resolve) { setTimeout(resolve, 100); });
+          var reply = null;
+          for (var attempt = 0; attempt < 3; attempt++) {
+            reply = await request({ url: coverUrl, responseType: 'base64', timeoutMs: 8000 });
+            if (reply && reply.status === 200) break;
+            if (!reply || reply.status < 500 || attempt === 2) break;
+            await new Promise(function (resolve) { setTimeout(resolve, 400 * (attempt + 1)); });
+          }
+          if (!reply || reply.status !== 200 || !reply.bodyBase64) throw new Error('HTTP ' + ((reply && reply.status) || '未知'));
+          image = await decode('data:' + mime + ';base64,' + reply.bodyBase64);
           var thumb = surface(128, 128); thumb.getContext('2d').drawImage(image, 0, 0, 128, 128);
           data = thumb.toDataURL('image/webp', .75);
           await bridge.files.writeText(coverPath, data);

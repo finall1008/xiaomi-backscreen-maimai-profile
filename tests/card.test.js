@@ -13,7 +13,7 @@ function card({ snapshot = null } = {}) {
   const repository = {
     async getProfile() { reads++; return { name: '缓存玩家', publicUpdatedAt: 0 }; },
     async getImages() { return { icon: 'cached-icon', plate: 'cached-plate', frame: 'cached-frame', covers: 'cached-atlas' }; },
-    refreshPublic() { requests++; return new Promise(resolve => { finish = resolve; }); }
+    refreshFast() { requests++; return new Promise(resolve => { finish = resolve; }); }
   };
   const document = { hidden: false };
   const window = {
@@ -50,7 +50,7 @@ function card({ snapshot = null } = {}) {
     complete: () => finish() };
 }
 
-test('refresh notifications reread cached data without requesting the public or paid API', async () => {
+test('refresh notifications reread cached data without requesting the fast or paid API', async () => {
   const c = card();
   await settle();
   const reads = c.reads;
@@ -76,7 +76,7 @@ test('startup and config changes only load cache, without scheduling automatic r
   c.instance.dispose();
 });
 
-test('manual pull refreshes public data and blocks duplicate in-flight requests', async () => {
+test('manual pull refreshes rating data and blocks duplicate in-flight requests', async () => {
   const c = card();
   await settle();
   const reads = c.reads;

@@ -161,7 +161,8 @@
       ctx.fillStyle = colors[index]; round(518, 261, 170, 32, 7); ctx.fill();
       text(labels[index], 18, 603, 277, 154, '#fff', 800, 'center');
       text(s.level, 48, 518, 322, 105, colors[index], 850);
-      text('/ ' + s.ds.toFixed(1), 20, 632, 326, 100, '#766880');
+      var ds = Number(s.ds);
+      text('/ ' + (isFinite(ds) ? ds.toFixed(1) : '—'), 20, 632, 326, 100, '#766880');
       ctx.fillStyle = '#fff4d9'; round(819, 304, 49, 28, 7); ctx.fill();
       text(s.type, 17, 843.5, 318, 40, '#e99512', 850, 'center');
       ctx.strokeStyle = '#ffffffb0'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(340, 350); ctx.lineTo(868, 350); ctx.stroke();
@@ -173,8 +174,8 @@
       ctx.strokeStyle = '#ffffff90'; ctx.beginPath(); ctx.moveTo(340, 468); ctx.lineTo(868, 468); ctx.stroke();
       text('DX SCORE', 12, 340, 486, 120, '#73657e', 750);
       var max = info.maxDx && info.maxDx[index];
-      text(s.dxScore + (max ? ' / ' + max : ''), 25, 340, 516, 345, '#3c344d', 750);
-      text('RA', 12, 709, 485, 50, '#716174', 800); text(s.ra, 48, 863, 514, 150, '#51405f', 850, 'right');
+      text(s.dxScore === null || s.dxScore === undefined ? '—' : s.dxScore + (max ? ' / ' + max : ''), 25, 340, 516, 345, '#3c344d', 750);
+      text('RA', 12, 709, 485, 50, '#716174', 800); text(s.ra === null || s.ra === undefined ? '—' : s.ra, 48, 863, 514, 150, '#51405f', 850, 'right');
     }
     function sample(now) {
       if (!animation) return;
@@ -224,7 +225,7 @@
       for (var d = 0; d < 3; d++) {
         ctx.fillStyle = d === page ? '#ffffff' : 'rgba(255,255,255,.45)'; ctx.beginPath(); ctx.arc(580 + 24 * d, 573, d === page ? 4 : 3, 0, Math.PI * 2); ctx.fill();
       }
-      var status = refresh.busy ? (refresh.message || '正在刷新公开资料…') : refresh.message;
+      var status = refresh.busy ? (refresh.message || '正在快速刷新…') : refresh.message;
       if (refresh.pull > 0) status = refresh.pull >= 64 ? '松手刷新 · 免费' : '下拉刷新 · 免费';
       if (status) {
         ctx.fillStyle = 'rgba(255,255,255,.94)'; round(352, 518, 504, 48, 16); ctx.fill();
