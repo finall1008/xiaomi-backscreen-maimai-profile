@@ -208,14 +208,15 @@ test('绑定：先 Turnstile，再 userdata -> rating -> catalog，并保存 tok
   assert.equal(profile.b35[0].achievements, 100.7003);
   assert.equal(profile.b35[0].rate, 'sssp');
   assert.equal(profile.b35[0].dxScore, null);
-  assert.equal(profile.b35[0].ra, null);
+  assert.equal(profile.b35[0].ra, 312);
   assert.equal(profile.b15[0].title, 'テスト曲');
+  assert.equal(profile.b15[0].ra, 270);
   assert.ok(profile.fullUpdatedAt > 0);
   assert.equal(JSON.stringify(fake.config).includes(QR_CODE), false);
   assert.equal(JSON.stringify(fake.storage).includes(QR_CODE), false);
 });
 
-test('快速刷新：只用 ratingToken 调 rating，不提交二维码，装饰和姓名保留', async () => {
+test('快速刷新：只用 ratingToken 调 rating，不提交二维码，装饰和姓名保留，且按 B35+B15 更新 Rating', async () => {
   const fake = boundBridge();
   const repository = MaiProfile.createRepository(fake.bridge);
 
@@ -223,7 +224,9 @@ test('快速刷新：只用 ratingToken 调 rating，不提交二维码，装饰
   assert.deepEqual(fake.calls.net.map(call => call.url), [RATING_URL]);
   assert.deepEqual(JSON.parse(fake.calls.net[0].body), { ratingToken: 'v1.existing' });
   assert.equal(profile.name, '旧玩家');
-  assert.equal(profile.rating, 15100, 'rating.rating 为 0 时保留上次完整资料的 Rating');
+  assert.equal(profile.rating, 582, 'rating.rating 为 0 时按 B35+B15 单曲 RA 求和更新总 Rating');
+  assert.equal(profile.b35[0].ra, 312);
+  assert.equal(profile.b15[0].ra, 270);
   assert.equal(profile.playCount, 1200);
   assert.equal(profile.iconId, 256001);
   assert.equal(profile.plateId, 559501);
@@ -461,5 +464,50 @@ test('B50 换歌后快速刷新仍能从全量分片缓存命中新曲', async (
   const profile = await repository.refreshFast();
   assert.equal(profile.b35[0].title, '新曲');
   assert.equal(profile.b35[0].coverUrl, 'https://shama.dxrating.net/images/cover/v2/new.jpg');
+  assert.equal(profile.b35[0].ra, 302);
+  assert.equal(profile.rating, 302);
   assert.deepEqual(fake.calls.net.map(call => call.url), [USERDATA_URL, RATING_URL, CATALOG_URL, RATING_URL]);
+});
+
+test('单曲 Rating 计算覆盖评级系数边界与异常输入', () => {
+  assert.equal(MaiProfile.scoreRating(14.9, 1005678), 335);
+  assert.equal(MaiProfile.scoreRating(13.0, 1004999), 290);
+  assert.equal(MaiProfile.scoreRating(13.0, 1000000), 280);
+  assert.equal(MaiProfile.scoreRating(14.4, 999999), 308);
+  assert.equal(MaiProfile.scoreRating(14.4, 998056), 303);
+  assert.equal(MaiProfile.scoreRating(13.0, 970000), 252);
+  assert.equal(MaiProfile.scoreRating(13.0, 50000), 0);
+  assert.equal(MaiProfile.scoreRating(0, 1005000), null);
+});
+
+test('快速刷新优先采用服务端非零 rating，缺定数或空列表时保留旧 Rating', async () => {
+  const serverRated = boundBridge({
+    routes: {
+      ...successfulRoutes(),
+      [RATING_URL]: jsonRoute({ userRating: ratingData({ rating: 15321 }) })
+    }
+  });
+  const withServerRating = await MaiProfile.createRepository(serverRated.bridge).refreshFast();
+  assert.equal(withServerRating.rating, 15321);
+
+  const missingDsCatalog = JSON.stringify({
+    '11761': { title: '缺定数曲', type: 'DX', level: ['5', '7+', '11', '13+'], ds: [5.0, 7.8, 11.0, 0], maxDx: [1, 1, 1, 1], artist: '', coverUrl: '' },
+    '11847': { title: 'テスト曲', type: 'STD', level: ['4', '6', '9', '12'], ds: [4.0, 6.0, 9.0, 12.0], maxDx: [1, 1, 1, 1], artist: '', coverUrl: '' }
+  });
+  const incomplete = boundBridge({
+    files: { 'cache/catalog-slim.json': missingDsCatalog }
+  });
+  const withMissingDs = await MaiProfile.createRepository(incomplete.bridge).refreshFast();
+  assert.equal(withMissingDs.b35[0].ra, null);
+  assert.equal(withMissingDs.b15[0].ra, 270);
+  assert.equal(withMissingDs.rating, 15100, '存在缺定数曲目时不以残缺总和覆盖原有 Rating');
+
+  const empty = boundBridge({
+    routes: {
+      ...successfulRoutes(),
+      [RATING_URL]: jsonRoute({ userRating: ratingData({ ratingList: [], newRatingList: [] }) })
+    }
+  });
+  const withEmptyList = await MaiProfile.createRepository(empty.bridge).refreshFast();
+  assert.equal(withEmptyList.rating, 15100, '空列表时不把原有 Rating 清零');
 });

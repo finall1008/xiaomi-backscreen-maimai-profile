@@ -180,6 +180,47 @@
     return 'acct-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
   }
 
+  // 舞萌 DX 评级系数表（[rawAchievement 下限, 系数 * 10]），rawAchievement = achievement * 10000。
+  var RATING_FACTORS = [
+    [1005000, 224],
+    [1004999, 222],
+    [1000000, 216],
+    [999999, 214],
+    [995000, 211],
+    [990000, 208],
+    [989999, 206],
+    [980000, 203],
+    [970000, 200],
+    [969999, 176],
+    [940000, 168],
+    [900000, 152],
+    [800000, 136],
+    [799999, 128],
+    [750000, 120],
+    [700000, 112],
+    [600000, 96],
+    [500000, 80],
+    [400000, 64],
+    [300000, 48],
+    [200000, 32],
+    [100000, 16]
+  ];
+
+  function scoreRating(ds, rawAchievement) {
+    var level = Number(ds);
+    var raw = Math.trunc(Number(rawAchievement));
+    if (!isFinite(level) || level <= 0 || !isFinite(raw) || raw < 0) return null;
+    var factor10 = 0;
+    for (var i = 0; i < RATING_FACTORS.length; i++) {
+      if (raw >= RATING_FACTORS[i][0]) {
+        factor10 = RATING_FACTORS[i][1];
+        break;
+      }
+    }
+    var capped = raw > 1005000 ? 1005000 : raw;
+    return Math.floor((Math.round(level * 10) * factor10 * capped) / 100000000);
+  }
+
   function gradeFor(achievement) {
     if (achievement >= 100.5) return 'sssp';
     if (achievement >= 100) return 'sss';
@@ -540,6 +581,7 @@
       var rawAchievement = Number(item.achievement);
       var song = catalog[String(songId)];
       if (songId <= 0 || levelIndex < 0 || levelIndex > 4 || !song || !isFinite(rawAchievement)) return null;
+      var ds = Number(song.ds[levelIndex]) || 0;
       var achievement = rawAchievement / 10000;
       return {
         song_id: songId,
@@ -547,10 +589,10 @@
         type: song.type,
         level_index: levelIndex,
         level: toText(song.level[levelIndex], ''),
-        ds: Number(song.ds[levelIndex]) || 0,
+        ds: ds,
         achievements: achievement,
         dxScore: null,
-        ra: null,
+        ra: scoreRating(ds, rawAchievement),
         rate: gradeFor(achievement),
         fc: '',
         fs: '',
@@ -565,12 +607,30 @@
       return normalizeScores(value.map(function (item) { return scoreFromRating(item, catalog); }).filter(Boolean), limit);
     }
 
-    function applyRating(profile, rating, catalog) {
+    function sumScoreRatings(rating, b35, b15) {
+      var expected = (Array.isArray(rating.ratingList) ? Math.min(rating.ratingList.length, 35) : 0)
+        + (Array.isArray(rating.newRatingList) ? Math.min(rating.newRatingList.length, 15) : 0);
+      var scores = b35.concat(b15);
+      if (expected <= 0 || scores.length !== expected) return 0;
+      var total = 0;
+      for (var i = 0; i < scores.length; i++) {
+        if (scores[i].ra === null || scores[i].ra === undefined) return 0;
+        total += scores[i].ra;
+      }
+      return total;
+    }
+
+    function applyRating(profile, rating, catalog, estimateTotal) {
       var next = normalizeProfile(profile);
       next.b35 = ratingScores(rating.ratingList, 35, catalog);
       next.b15 = ratingScores(rating.newRatingList, 15, catalog);
       var ratingValue = toInt(rating.rating, 0);
-      if (ratingValue > 0) next.rating = ratingValue;
+      if (ratingValue > 0) {
+        next.rating = ratingValue;
+      } else if (estimateTotal) {
+        var computed = sumScoreRatings(rating, next.b35, next.b15);
+        if (computed > 0) next.rating = computed;
+      }
       return next;
     }
 
@@ -609,7 +669,7 @@
       next.courseRank = toInt(user.courseRank, 0);
       next.classRank = toInt(user.classRank, 0);
       next.fullUpdatedAt = now();
-      if (rating && catalog) next = applyRating(next, rating, catalog);
+      if (rating && catalog) next = applyRating(next, rating, catalog, user.playerRating === undefined);
       return next;
     }
 
@@ -674,7 +734,7 @@
       }
       var catalog = await loadCatalog(false, ratingIds(rating));
       var previous = await getProfile();
-      var next = applyRating(previous, rating, catalog);
+      var next = applyRating(previous, rating, catalog, true);
       next.account = accountId;
       next.publicUpdatedAt = now();
       await ensureAccount(accountId);
@@ -864,6 +924,7 @@
     snapshotImages: snapshotImages,
     parseOfficialQr: parseOfficialQr,
     standardQrCode: standardQrCode,
+    scoreRating: scoreRating,
     imageUrl: imageUrl,
     cachePath: cachePath,
     configKey: CONFIG_KEY,
