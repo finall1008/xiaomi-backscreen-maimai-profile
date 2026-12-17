@@ -23,12 +23,14 @@
   var CATALOG_CACHE_PATH = 'cache/catalog-slim.json';
   var CATALOG_CACHE_DIR = 'cache/catalog';
   var CATALOG_SHARDS = 8;
+  var CATALOG_VERSION = 2;
+  var CN_VERSION_FALLBACKS = ['CiRCLE PLUS', 'CiRCLE'];
 
   var API_BASE = 'https://wmapi.cloud.finall1008.top:7999';
   var CHALLENGE_URL = API_BASE + '/challenge';
   var CATALOG_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
   var DX_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
-  var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, 're:master': 4 };
+  var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, remaster: 4, 're:master': 4 };
   var TROPHY_API = 'https://maimai.lxns.net/api/v0/maimai/trophy/';
   var ASSET_BASE = 'https://assets2.lxns.net/maimai/';
   var RANK_BASE = 'https://maimai.lxns.net/assets/maimai/';
@@ -206,7 +208,23 @@
     [100000, 16]
   ];
 
-  function scoreRating(ds, rawAchievement) {
+  function normalizeCombo(value) {
+    if (typeof value === 'string') {
+      var trimmed = value.trim().toLowerCase();
+      if (trimmed === 'fc' || trimmed === 'fcp' || trimmed === 'ap' || trimmed === 'app') return trimmed;
+      if (trimmed === 'fc+') return 'fcp';
+      if (trimmed === 'ap+') return 'app';
+      return '';
+    }
+    var num = toInt(value, 0);
+    if (num === 1) return 'fc';
+    if (num === 2) return 'fcp';
+    if (num === 3) return 'ap';
+    if (num === 4) return 'app';
+    return '';
+  }
+
+  function scoreRating(ds, rawAchievement, fc) {
     var level = Number(ds);
     var raw = Math.trunc(Number(rawAchievement));
     if (!isFinite(level) || level <= 0 || !isFinite(raw) || raw < 0) return null;
@@ -218,7 +236,10 @@
       }
     }
     var capped = raw > 1005000 ? 1005000 : raw;
-    return Math.floor((Math.round(level * 10) * factor10 * capped) / 100000000);
+    var combo = normalizeCombo(fc);
+    // 舞萌 DX 2027 (CiRCLE)：AP / AP+ 单曲 Rating 额外 +1；101.0000% 必为 AP+。
+    var apBonus = (combo === 'ap' || combo === 'app' || (fc === undefined && raw >= 1010000)) ? 1 : 0;
+    return Math.floor((Math.round(level * 10) * factor10 * capped) / 100000000) + apBonus;
   }
 
   function gradeFor(achievement) {
@@ -426,10 +447,25 @@
 
     async function readCatalogCache(ids) {
       var map = {};
+      var need = null;
+      if (ids && ids.length) {
+        need = {};
+        ids.forEach(function (id) { need[String(id)] = true; });
+      }
+      function pickFrom(source) {
+        if (!source || typeof source !== 'object') return;
+        if (need) {
+          Object.keys(need).forEach(function (key) {
+            if (source[key] && !map[key]) map[key] = source[key];
+          });
+        } else {
+          Object.keys(source).forEach(function (key) { map[key] = source[key]; });
+        }
+      }
       try {
         var legacy = await bridge.files.readText(CATALOG_CACHE_PATH);
         var parsed = legacy ? JSON.parse(legacy) : null;
-        if (parsed && typeof parsed === 'object') map = parsed;
+        pickFrom(parsed);
       } catch (error) { /* 旧单文件缓存不存在。 */ }
       var missing = (ids || []).filter(function (id) { return !map[String(id)]; });
       var shards = {};
@@ -442,9 +478,7 @@
         try {
           var text = await bridge.files.readText(CATALOG_CACHE_DIR + '/' + keys[i] + '.json');
           var part = text ? JSON.parse(text) : null;
-          if (part && typeof part === 'object') {
-            Object.keys(part).forEach(function (key) { map[key] = part[key]; });
-          }
+          pickFrom(part);
         } catch (error) { /* 分片尚未写入。 */ }
       }
       return map;
@@ -480,6 +514,28 @@
       return ids;
     }
 
+    function resolveSheetLevel(sheet) {
+      var cn = sheet && sheet.serverOverrides && sheet.serverOverrides.cn;
+      var multiver = sheet && sheet.multiverInternalLevelValue;
+      var level = cn && cn.level !== undefined && cn.level !== null && cn.level !== ''
+        ? toText(cn.level, '')
+        : toText(sheet && sheet.level, '');
+      var ds = null;
+      if (cn && cn.levelValue !== undefined && cn.levelValue !== null && isFinite(Number(cn.levelValue))) {
+        ds = Number(cn.levelValue);
+      } else if (multiver && typeof multiver === 'object') {
+        for (var i = 0; i < CN_VERSION_FALLBACKS.length; i++) {
+          var candidate = multiver[CN_VERSION_FALLBACKS[i]];
+          if (candidate !== undefined && candidate !== null && isFinite(Number(candidate))) {
+            ds = Number(candidate);
+            break;
+          }
+        }
+      }
+      if (ds === null) ds = Number(sheet && sheet.internalLevelValue) || 0;
+      return { level: level, ds: ds };
+    }
+
     function catalogMap(raw) {
       var songs = Array.isArray(raw) ? raw : raw && Array.isArray(raw.songs) ? raw.songs : null;
       if (!songs) throw new Error('曲目数据格式错误');
@@ -490,6 +546,7 @@
           var legacyId = toInt(song.id, 0);
           if (legacyId <= 0) return;
           map[String(legacyId)] = {
+            v: CATALOG_VERSION,
             title: toText(song.title, ''),
             type: toText(song.type, 'DX'),
             level: Array.isArray(song.level) ? song.level : [],
@@ -510,6 +567,7 @@
           var entry = groups[key];
           if (!entry) {
             entry = groups[key] = {
+              v: CATALOG_VERSION,
               title: toText(song.title, ''),
               type: toText(sheet.type, 'DX').toUpperCase(),
               level: [],
@@ -519,8 +577,9 @@
               coverUrl: coverUrl
             };
           }
-          entry.level[index] = toText(sheet.level, '');
-          entry.ds[index] = Number(sheet.internalLevelValue) || 0;
+          var resolved = resolveSheetLevel(sheet);
+          entry.level[index] = resolved.level;
+          entry.ds[index] = resolved.ds;
           entry.maxDx[index] = sheet.noteCounts && isFinite(Number(sheet.noteCounts.total))
             ? Number(sheet.noteCounts.total) * 3 : 0;
         });
@@ -539,12 +598,14 @@
       return filtered;
     }
 
-    function coversIds(map, ids) {
+    function coversIds(map, ids, requireCurrentVersion) {
       if (!map || !ids) return true;
       return ids.every(function (id) {
         var entry = map[String(id)];
-        // 旧版 50 首缓存没有 maxDx；升级后强制重新拉全量数据。
-        return !!entry && Array.isArray(entry.maxDx) && entry.maxDx.length > 0;
+        // 旧版 50 首缓存没有 maxDx；主屏升级到 2027 后要求重新拉取国服定数与 Re:MASTER 谱面。
+        if (!entry || !Array.isArray(entry.maxDx) || entry.maxDx.length === 0) return false;
+        if (requireCurrentVersion && entry.v !== CATALOG_VERSION) return false;
+        return true;
       });
     }
 
@@ -583,6 +644,8 @@
       if (songId <= 0 || levelIndex < 0 || levelIndex > 4 || !song || !isFinite(rawAchievement)) return null;
       var ds = Number(song.ds[levelIndex]) || 0;
       var achievement = rawAchievement / 10000;
+      var fc = normalizeCombo(item.fc !== undefined ? item.fc : item.comboStatus);
+      if (!fc && Math.trunc(rawAchievement) >= 1010000) fc = 'app';
       return {
         song_id: songId,
         title: song.title,
@@ -592,9 +655,9 @@
         ds: ds,
         achievements: achievement,
         dxScore: null,
-        ra: scoreRating(ds, rawAchievement),
+        ra: scoreRating(ds, rawAchievement, fc || undefined),
         rate: gradeFor(achievement),
-        fc: '',
+        fc: fc,
         fs: '',
         coverUrl: toText(song.coverUrl, ''),
         artist: toText(song.artist, ''),
@@ -909,7 +972,7 @@
         });
         if (!ids.length) return null;
         var cached = await readCatalogCache(ids);
-        if (cached && coversIds(cached, ids)) return cached;
+        if (cached && coversIds(cached, ids, true)) return cached;
         return loadCatalog(true, ids);
       }
     };
@@ -953,14 +1016,29 @@
 /* Shared rear-host / main-screen Canvas renderer. Every paint runs inside RAF. */
 (function (root) {
   'use strict';
-  var tiers = [1000, 2000, 4000, 7000, 10000, 12000, 13000, 14000, 14500, 15000];
+  var tiers = [1000, 2000, 4000, 7000, 10000, 12000, 13000, 14000, 14500, 15000, 16000];
   var labels = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'Re:MASTER'];
   var colors = ['#168a48', '#d68a12', '#d53b53', '#853cc4', '#9958ad'];
   var tints = ['#dff9e8', '#fff2d8', '#ffe4e9', '#f0e2ff', '#f6ecff'];
   var grades = ['sssp', 'sss', 'ssp', 'ss', 'sp', 's', 'aaa', 'aa', 'a', 'bbb', 'bb', 'b', 'c', 'd'];
   function ratingTier(rating) {
     for (var i = 0; i < tiers.length; i++) if (rating < tiers[i]) return i + 1;
-    return 11;
+    return 12;
+  }
+  function ratingStar(rating) {
+    if (rating >= 16750) return 4;
+    if (rating >= 16500) return 3;
+    if (rating >= 16250) return 2;
+    if (rating >= 16000) return 1;
+    if (rating >= 15750) return 4;
+    if (rating >= 15500) return 3;
+    if (rating >= 15250) return 2;
+    if (rating >= 15000) return 1;
+    if (rating >= 14750) return 2;
+    if (rating >= 14500) return 1;
+    if (rating >= 14250) return 2;
+    if (rating >= 14000) return 1;
+    return 0;
   }
   function mix(a, b, t) { return a + (b - a) * t; }
   function pageState(index) { return { expanded: index === 1 ? 1 : 0, score: index === 2 ? 1 : 0 }; }
@@ -1037,12 +1115,18 @@
     function paint(key, x, y, w, h) { if (images[key]) ctx.drawImage(images[key], x, y, w, h); }
     function rating(x, y, w) {
       var scale = w / 664;
-      var digits = String(Math.max(0, Math.floor(profile.rating || 0))).padStart(5, '0');
-      if (!images.rating || digits.length > 5) { text(profile.rating || 0, w / 10, x, y + w * .1, w, '#252233'); return; }
+      var raw = Math.max(0, Math.floor(profile.rating || 0));
+      var textValue = String(raw);
+      if (!images.rating || textValue.length > 5) { text(raw, w / 10, x, y + w * .1, w, '#252233'); return; }
+      var digits = textValue.padStart(5, ' ');
       paint('rating', x, y, w, 130 * scale);
-      for (var i = 0; i < 5; i++) paint('d' + digits[i],
-        x + (85 * 664 / 186 + i * 15 * 664 / 186) * scale,
-        y + (8 * 130 / 35) * scale, 17 * 664 / 186 * scale, 20 * 130 / 35 * scale);
+      for (var i = 0; i < 5; i++) {
+        if (digits[i] === ' ') continue;
+        paint('d' + digits[i],
+          x + (308 + i * 53.6 + (53.6 - 58) / 2) * scale,
+          y + 31 * scale, 58 * scale, 68 * scale);
+      }
+      if (images.ratingStar) paint('ratingStar', x + 592.5 * scale, y, 78 * scale, 130 * scale);
     }
     function glassPanel(key, y, h, r, tint) {
       var x = 320, w = 568;
@@ -1189,7 +1273,10 @@
       profile = value || {}; dynamic = dynamicImages || {};
       var color = String(profile.titleColor || 'normal').toLowerCase();
       if (['normal', 'bronze', 'silver', 'gold', 'rainbow'].indexOf(color) < 0) color = 'normal';
-      image('rating', assetBase + 'rating-' + String(ratingTier(profile.rating || 0)).padStart(2, '0') + '.png');
+      var ratingValue = profile.rating || 0;
+      var star = ratingStar(ratingValue);
+      image('rating', assetBase + 'rating-' + String(ratingTier(ratingValue)).padStart(2, '0') + '.png');
+      image('ratingStar', star ? assetBase + 'rating-star-0' + star + '.png' : '');
       image('title', assetBase + 'title-' + color + '.png');
       ['icon', 'plate', 'frame', 'course', 'class', 'glassProfile', 'glassScore', 'covers'].forEach(function (key) { image(key, dynamic[key]); });
       var pool = (profile.b35 || []).concat(profile.b15 || []);
@@ -1214,7 +1301,7 @@
       setRefreshState: function (value) { Object.keys(value).forEach(function (key) { refresh[key] = value[key]; }); requestDraw(); },
       requestDraw: requestDraw, dispose: dispose, size: { width: W, height: H } };
   }
-  root.MaiRenderer = { create: create, ratingTier: ratingTier };
+  root.MaiRenderer = { create: create, ratingTier: ratingTier, ratingStar: ratingStar };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.MaiRenderer;
 })(typeof window !== 'undefined' ? window : globalThis);
 
@@ -1563,7 +1650,8 @@
     notice: '',
     rebinding: false,
     qrNoticeAcknowledged: false,
-    assetBusy: false
+    assetBusy: false,
+    turnstilePopupSupported: false
   };
 
   var dom = {};
@@ -1599,7 +1687,10 @@
     dom.bindFast = byId('bind-fast');
     dom.rebindFast = byId('rebind-fast');
     dom.turnstilePanel = byId('turnstile-panel');
+    dom.turnstileHint = byId('turnstile-hint');
     dom.turnstileFrame = byId('turnstile-frame');
+    dom.turnstilePopup = byId('turnstile-popup');
+    dom.turnstileReload = byId('turnstile-reload');
     dom.turnstileCancel = byId('turnstile-cancel');
     dom.qrNotice = byId('qr-notice');
     dom.qrNoticeNever = byId('qr-notice-never');
@@ -1897,30 +1988,139 @@
 
   /* ---------- Cloudflare Turnstile ---------- */
 
+  function probeTurnstilePopupSupport() {
+    if (!api || !api.challengeUrl || typeof window.MaiWebRequest !== 'function') return;
+    window.MaiWebRequest({ url: api.challengeUrl, method: 'GET', timeoutMs: 8000 })
+      .then(function (reply) {
+        if (reply && reply.status >= 200 && reply.status < 300 && typeof reply.body === 'string') {
+          state.turnstilePopupSupported = reply.body.indexOf('window.opener') >= 0;
+        }
+      })
+      .catch(function () {});
+  }
+
   function acquireTurnstile() {
     if (pendingTurnstile) return Promise.reject(new Error('人机验证正在进行'));
     return new Promise(function (resolve, reject) {
       var frame = dom.turnstileFrame;
       var panel = dom.turnstilePanel;
+      var hint = dom.turnstileHint;
+      var popupButton = dom.turnstilePopup;
       if (!frame || !api || !api.challengeUrl) {
         reject(new Error('人机验证组件不可用'));
         return;
       }
-      var origin;
       var originMatch = /^(https?:\/\/[^/]+)/.exec(api.challengeUrl);
       if (!originMatch) {
         reject(new Error('人机验证地址无效'));
         return;
       }
-      origin = originMatch[1];
+      var origin = originMatch[1];
       var settled = false;
       var timer = null;
+      var slowTimer = null;
+      var popupPoll = null;
+      var activePopup = null;
+      var mode = 'iframe';
+
+      function setHint(message) {
+        if (hint) hint.textContent = message;
+      }
+      function clearSlowTimer() {
+        if (slowTimer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(slowTimer);
+        slowTimer = null;
+      }
+      function clearPopupPoll() {
+        if (popupPoll !== null && typeof window.clearInterval === 'function') window.clearInterval(popupPoll);
+        popupPoll = null;
+      }
+      function closePopup() {
+        clearPopupPoll();
+        if (activePopup) {
+          try {
+            if (!activePopup.closed && typeof activePopup.close === 'function') activePopup.close();
+          } catch (_) {}
+          activePopup = null;
+        }
+      }
+      function resetTimeout() {
+        if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
+        timer = null;
+        if (typeof window.setTimeout === 'function') {
+          timer = window.setTimeout(function () { finish(new Error('人机验证超时')); }, 120000);
+        }
+      }
+      function startSlowHint() {
+        clearSlowTimer();
+        if (typeof window.setTimeout === 'function') {
+          slowTimer = window.setTimeout(function () {
+            if (settled) return;
+            setHint(state.turnstilePopupSupported
+              ? '验证组件加载较慢，可点「在独立窗口验证」或「重新加载」，并确认网络可访问 Cloudflare。'
+              : '验证组件加载较慢，可点「重新加载」，并确认网络可访问 challenges.cloudflare.com。');
+          }, 12000);
+        }
+      }
+      function loadIframe() {
+        closePopup();
+        mode = 'iframe';
+        frame.hidden = false;
+        if (popupButton) {
+          popupButton.hidden = !(state.turnstilePopupSupported && typeof window.open === 'function');
+          popupButton.textContent = '在独立窗口验证';
+        }
+        setHint('正在加载 Cloudflare 人机验证…');
+        resetTimeout();
+        startSlowHint();
+        frame.src = api.challengeUrl + '?v=' + Date.now();
+      }
+      function openPopup() {
+        if (typeof window.open !== 'function') return false;
+        closePopup();
+        var opened = null;
+        try {
+          opened = window.open(api.challengeUrl + '?mode=popup&v=' + Date.now(), 'maimai-turnstile');
+        } catch (_) {
+          opened = null;
+        }
+        if (!opened) return false;
+        activePopup = opened;
+        mode = 'popup';
+        frame.src = 'about:blank';
+        frame.hidden = true;
+        if (popupButton) {
+          popupButton.hidden = false;
+          popupButton.textContent = '重新打开验证窗口';
+        }
+        setHint('已在独立窗口打开人机验证，完成后会自动返回继续。');
+        resetTimeout();
+        clearSlowTimer();
+        if (typeof window.setInterval === 'function') {
+          popupPoll = window.setInterval(function () {
+            if (settled || !activePopup) return;
+            if (activePopup.closed) {
+              closePopup();
+              setHint('验证窗口已关闭。可点「重新打开验证窗口」或「重新加载」改用页内验证。');
+            }
+          }, 500);
+        }
+        return true;
+      }
+      function onFrameLoad() {
+        if (settled || mode !== 'iframe' || !frame.src || frame.src === 'about:blank') return;
+        setHint('请在下框完成人机验证后继续。如验证码长时间未显示，请点「重新加载」。');
+      }
       function cleanup() {
         if (settled) return;
         settled = true;
         if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
+        clearSlowTimer();
+        closePopup();
         if (typeof window.removeEventListener === 'function') window.removeEventListener('message', onMessage);
+        if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onFrameLoad);
         frame.src = 'about:blank';
+        frame.hidden = false;
+        if (popupButton) popupButton.hidden = true;
         if (panel) panel.hidden = true;
         pendingTurnstile = null;
       }
@@ -1931,21 +2131,38 @@
         else resolve(token);
       }
       function onMessage(event) {
-        if (event.source !== frame.contentWindow || event.origin !== origin) return;
+        var validSource = (activePopup && event.source === activePopup) || event.source === frame.contentWindow;
+        if (!validSource || event.origin !== origin) return;
         var message = event.data || {};
         if (message.type === 'maimai-turnstile' && typeof message.token === 'string' && message.token) {
           finish(null, message.token);
+        } else if (message.type === 'maimai-turnstile-ready') {
+          clearSlowTimer();
+          setHint(mode === 'popup' ? '请在弹出的验证窗口中完成验证。' : '请在下框完成验证后继续。');
         } else if (message.type === 'maimai-turnstile-error') {
-          finish(new Error('人机验证未通过'));
+          var code = message.code ? String(message.code).trim() : '';
+          finish(new Error(code ? '人机验证未通过（' + code + '）' : '人机验证未通过'));
         }
       }
       window.addEventListener('message', onMessage);
-      pendingTurnstile = { cancel: function () { finish(new Error('已取消人机验证')); } };
-      if (panel) panel.hidden = false;
-      frame.src = api.challengeUrl + '?v=' + Date.now();
-      if (typeof window.setTimeout === 'function') {
-        timer = window.setTimeout(function () { finish(new Error('人机验证超时')); }, 120000);
+      if (typeof frame.addEventListener === 'function') frame.addEventListener('load', onFrameLoad);
+      pendingTurnstile = {
+        cancel: function () { finish(new Error('已取消人机验证')); },
+        reload: function () {
+          if (settled) return;
+          loadIframe();
+        },
+        openPopup: function () {
+          if (settled) return;
+          if (!openPopup()) loadIframe();
+        }
+      };
+      if (panel) {
+        panel.hidden = false;
+        if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'center' });
       }
+      if (state.turnstilePopupSupported && openPopup()) return;
+      loadIframe();
     });
   }
 
@@ -2157,6 +2374,12 @@
     if (dom.retryAssets) dom.retryAssets.addEventListener('click', function () { retryAssets(); });
     if (dom.bindFast) dom.bindFast.addEventListener('click', function () { confirmBind(); });
     if (dom.rebindFast) dom.rebindFast.addEventListener('click', beginRebind);
+    if (dom.turnstilePopup) dom.turnstilePopup.addEventListener('click', function () {
+      if (pendingTurnstile) pendingTurnstile.openPopup();
+    });
+    if (dom.turnstileReload) dom.turnstileReload.addEventListener('click', function () {
+      if (pendingTurnstile) pendingTurnstile.reload();
+    });
     if (dom.turnstileCancel) dom.turnstileCancel.addEventListener('click', function () {
       if (pendingTurnstile) pendingTurnstile.cancel();
     });
@@ -2222,6 +2445,7 @@
         if (state.repository && typeof state.repository.ensureCatalog === 'function') {
           state.repository.ensureCatalog().catch(function () { /* 曲目缓存稍后重试 */ });
         }
+        probeTurnstilePopupSupport();
       } catch (error) {
         showError(errorText(error));
         setStatus('资料加载失败');

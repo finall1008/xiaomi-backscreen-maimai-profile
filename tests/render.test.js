@@ -34,12 +34,50 @@ test('initial data, image completion and status only draw inside RAF; disposal s
   assert.equal(paints, beforeImage);
 });
 
-test('rating tier matches existing thresholds', () => {
+test('rating tier and 2027 star badges match CiRCLE thresholds', () => {
   const window = {};
   vm.runInNewContext(readFileSync('src/shared/render.js', 'utf8'), { window });
   assert.equal(window.MaiRenderer.ratingTier(0), 1);
   assert.equal(window.MaiRenderer.ratingTier(14500), 10);
   assert.equal(window.MaiRenderer.ratingTier(15000), 11);
+  assert.equal(window.MaiRenderer.ratingTier(15999), 11);
+  assert.equal(window.MaiRenderer.ratingTier(16000), 12);
+  assert.equal(window.MaiRenderer.ratingStar(13999), 0);
+  assert.equal(window.MaiRenderer.ratingStar(14000), 1);
+  assert.equal(window.MaiRenderer.ratingStar(14250), 2);
+  assert.equal(window.MaiRenderer.ratingStar(14500), 1);
+  assert.equal(window.MaiRenderer.ratingStar(14750), 2);
+  assert.equal(window.MaiRenderer.ratingStar(15000), 1);
+  assert.equal(window.MaiRenderer.ratingStar(15250), 2);
+  assert.equal(window.MaiRenderer.ratingStar(15500), 3);
+  assert.equal(window.MaiRenderer.ratingStar(15750), 4);
+  assert.equal(window.MaiRenderer.ratingStar(16000), 1);
+  assert.equal(window.MaiRenderer.ratingStar(16250), 2);
+  assert.equal(window.MaiRenderer.ratingStar(16500), 3);
+  assert.equal(window.MaiRenderer.ratingStar(16750), 4);
+});
+
+test('rating draws 16000+ rainbow kiwami plate with star badge and omits leading zeros below 10000', () => {
+  const c = animatedRenderer(0);
+  c.renderer.setProfile({ account: '1', name: '极虹玩家', rating: 16520 }, {});
+  c.renderer.setPage(1, true);
+  c.step();
+  assert.ok(c.pictures.some(p => p.source === 'assets/rating-12.png'));
+  assert.ok(c.pictures.some(p => p.source === 'assets/rating-star-03.png'));
+  const drawnDigits = c.pictures.filter(p => p.source && p.source.startsWith('assets/digit-')).map(p => p.source);
+  assert.deepEqual(drawnDigits, [
+    'assets/digit-1.png', 'assets/digit-6.png', 'assets/digit-5.png', 'assets/digit-2.png', 'assets/digit-0.png'
+  ]);
+
+  c.renderer.setProfile({ account: '1', name: '低分玩家', rating: 9850 }, {});
+  c.step();
+  assert.ok(c.pictures.some(p => p.source === 'assets/rating-05.png'));
+  assert.equal(c.pictures.some(p => p.source && p.source.startsWith('assets/rating-star-')), false);
+  const shortDigits = c.pictures.filter(p => p.source && p.source.startsWith('assets/digit-')).map(p => p.source);
+  assert.deepEqual(shortDigits, [
+    'assets/digit-9.png', 'assets/digit-8.png', 'assets/digit-5.png', 'assets/digit-0.png'
+  ]);
+  c.renderer.dispose();
 });
 
 

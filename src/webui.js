@@ -27,7 +27,8 @@
     notice: '',
     rebinding: false,
     qrNoticeAcknowledged: false,
-    assetBusy: false
+    assetBusy: false,
+    turnstilePopupSupported: false
   };
 
   var dom = {};
@@ -63,7 +64,10 @@
     dom.bindFast = byId('bind-fast');
     dom.rebindFast = byId('rebind-fast');
     dom.turnstilePanel = byId('turnstile-panel');
+    dom.turnstileHint = byId('turnstile-hint');
     dom.turnstileFrame = byId('turnstile-frame');
+    dom.turnstilePopup = byId('turnstile-popup');
+    dom.turnstileReload = byId('turnstile-reload');
     dom.turnstileCancel = byId('turnstile-cancel');
     dom.qrNotice = byId('qr-notice');
     dom.qrNoticeNever = byId('qr-notice-never');
@@ -361,30 +365,139 @@
 
   /* ---------- Cloudflare Turnstile ---------- */
 
+  function probeTurnstilePopupSupport() {
+    if (!api || !api.challengeUrl || typeof window.MaiWebRequest !== 'function') return;
+    window.MaiWebRequest({ url: api.challengeUrl, method: 'GET', timeoutMs: 8000 })
+      .then(function (reply) {
+        if (reply && reply.status >= 200 && reply.status < 300 && typeof reply.body === 'string') {
+          state.turnstilePopupSupported = reply.body.indexOf('window.opener') >= 0;
+        }
+      })
+      .catch(function () {});
+  }
+
   function acquireTurnstile() {
     if (pendingTurnstile) return Promise.reject(new Error('人机验证正在进行'));
     return new Promise(function (resolve, reject) {
       var frame = dom.turnstileFrame;
       var panel = dom.turnstilePanel;
+      var hint = dom.turnstileHint;
+      var popupButton = dom.turnstilePopup;
       if (!frame || !api || !api.challengeUrl) {
         reject(new Error('人机验证组件不可用'));
         return;
       }
-      var origin;
       var originMatch = /^(https?:\/\/[^/]+)/.exec(api.challengeUrl);
       if (!originMatch) {
         reject(new Error('人机验证地址无效'));
         return;
       }
-      origin = originMatch[1];
+      var origin = originMatch[1];
       var settled = false;
       var timer = null;
+      var slowTimer = null;
+      var popupPoll = null;
+      var activePopup = null;
+      var mode = 'iframe';
+
+      function setHint(message) {
+        if (hint) hint.textContent = message;
+      }
+      function clearSlowTimer() {
+        if (slowTimer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(slowTimer);
+        slowTimer = null;
+      }
+      function clearPopupPoll() {
+        if (popupPoll !== null && typeof window.clearInterval === 'function') window.clearInterval(popupPoll);
+        popupPoll = null;
+      }
+      function closePopup() {
+        clearPopupPoll();
+        if (activePopup) {
+          try {
+            if (!activePopup.closed && typeof activePopup.close === 'function') activePopup.close();
+          } catch (_) {}
+          activePopup = null;
+        }
+      }
+      function resetTimeout() {
+        if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
+        timer = null;
+        if (typeof window.setTimeout === 'function') {
+          timer = window.setTimeout(function () { finish(new Error('人机验证超时')); }, 120000);
+        }
+      }
+      function startSlowHint() {
+        clearSlowTimer();
+        if (typeof window.setTimeout === 'function') {
+          slowTimer = window.setTimeout(function () {
+            if (settled) return;
+            setHint(state.turnstilePopupSupported
+              ? '验证组件加载较慢，可点「在独立窗口验证」或「重新加载」，并确认网络可访问 Cloudflare。'
+              : '验证组件加载较慢，可点「重新加载」，并确认网络可访问 challenges.cloudflare.com。');
+          }, 12000);
+        }
+      }
+      function loadIframe() {
+        closePopup();
+        mode = 'iframe';
+        frame.hidden = false;
+        if (popupButton) {
+          popupButton.hidden = !(state.turnstilePopupSupported && typeof window.open === 'function');
+          popupButton.textContent = '在独立窗口验证';
+        }
+        setHint('正在加载 Cloudflare 人机验证…');
+        resetTimeout();
+        startSlowHint();
+        frame.src = api.challengeUrl + '?v=' + Date.now();
+      }
+      function openPopup() {
+        if (typeof window.open !== 'function') return false;
+        closePopup();
+        var opened = null;
+        try {
+          opened = window.open(api.challengeUrl + '?mode=popup&v=' + Date.now(), 'maimai-turnstile');
+        } catch (_) {
+          opened = null;
+        }
+        if (!opened) return false;
+        activePopup = opened;
+        mode = 'popup';
+        frame.src = 'about:blank';
+        frame.hidden = true;
+        if (popupButton) {
+          popupButton.hidden = false;
+          popupButton.textContent = '重新打开验证窗口';
+        }
+        setHint('已在独立窗口打开人机验证，完成后会自动返回继续。');
+        resetTimeout();
+        clearSlowTimer();
+        if (typeof window.setInterval === 'function') {
+          popupPoll = window.setInterval(function () {
+            if (settled || !activePopup) return;
+            if (activePopup.closed) {
+              closePopup();
+              setHint('验证窗口已关闭。可点「重新打开验证窗口」或「重新加载」改用页内验证。');
+            }
+          }, 500);
+        }
+        return true;
+      }
+      function onFrameLoad() {
+        if (settled || mode !== 'iframe' || !frame.src || frame.src === 'about:blank') return;
+        setHint('请在下框完成人机验证后继续。如验证码长时间未显示，请点「重新加载」。');
+      }
       function cleanup() {
         if (settled) return;
         settled = true;
         if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
+        clearSlowTimer();
+        closePopup();
         if (typeof window.removeEventListener === 'function') window.removeEventListener('message', onMessage);
+        if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onFrameLoad);
         frame.src = 'about:blank';
+        frame.hidden = false;
+        if (popupButton) popupButton.hidden = true;
         if (panel) panel.hidden = true;
         pendingTurnstile = null;
       }
@@ -395,21 +508,38 @@
         else resolve(token);
       }
       function onMessage(event) {
-        if (event.source !== frame.contentWindow || event.origin !== origin) return;
+        var validSource = (activePopup && event.source === activePopup) || event.source === frame.contentWindow;
+        if (!validSource || event.origin !== origin) return;
         var message = event.data || {};
         if (message.type === 'maimai-turnstile' && typeof message.token === 'string' && message.token) {
           finish(null, message.token);
+        } else if (message.type === 'maimai-turnstile-ready') {
+          clearSlowTimer();
+          setHint(mode === 'popup' ? '请在弹出的验证窗口中完成验证。' : '请在下框完成验证后继续。');
         } else if (message.type === 'maimai-turnstile-error') {
-          finish(new Error('人机验证未通过'));
+          var code = message.code ? String(message.code).trim() : '';
+          finish(new Error(code ? '人机验证未通过（' + code + '）' : '人机验证未通过'));
         }
       }
       window.addEventListener('message', onMessage);
-      pendingTurnstile = { cancel: function () { finish(new Error('已取消人机验证')); } };
-      if (panel) panel.hidden = false;
-      frame.src = api.challengeUrl + '?v=' + Date.now();
-      if (typeof window.setTimeout === 'function') {
-        timer = window.setTimeout(function () { finish(new Error('人机验证超时')); }, 120000);
+      if (typeof frame.addEventListener === 'function') frame.addEventListener('load', onFrameLoad);
+      pendingTurnstile = {
+        cancel: function () { finish(new Error('已取消人机验证')); },
+        reload: function () {
+          if (settled) return;
+          loadIframe();
+        },
+        openPopup: function () {
+          if (settled) return;
+          if (!openPopup()) loadIframe();
+        }
+      };
+      if (panel) {
+        panel.hidden = false;
+        if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'center' });
       }
+      if (state.turnstilePopupSupported && openPopup()) return;
+      loadIframe();
     });
   }
 
@@ -621,6 +751,12 @@
     if (dom.retryAssets) dom.retryAssets.addEventListener('click', function () { retryAssets(); });
     if (dom.bindFast) dom.bindFast.addEventListener('click', function () { confirmBind(); });
     if (dom.rebindFast) dom.rebindFast.addEventListener('click', beginRebind);
+    if (dom.turnstilePopup) dom.turnstilePopup.addEventListener('click', function () {
+      if (pendingTurnstile) pendingTurnstile.openPopup();
+    });
+    if (dom.turnstileReload) dom.turnstileReload.addEventListener('click', function () {
+      if (pendingTurnstile) pendingTurnstile.reload();
+    });
     if (dom.turnstileCancel) dom.turnstileCancel.addEventListener('click', function () {
       if (pendingTurnstile) pendingTurnstile.cancel();
     });
@@ -686,6 +822,7 @@
         if (state.repository && typeof state.repository.ensureCatalog === 'function') {
           state.repository.ensureCatalog().catch(function () { /* 曲目缓存稍后重试 */ });
         }
+        probeTurnstilePopupSupport();
       } catch (error) {
         showError(errorText(error));
         setStatus('资料加载失败');

@@ -85,7 +85,8 @@ Node 测试覆盖资料映射、账号切换、二维码转换、手势判定、
 素材来源：
 
 - [落雪公开资源文档](https://maimai.lxns.net/docs/api/maimai#游戏资源)：头像、姓名框、背景及称号元数据。
-- [maimaiDX](https://github.com/Yuri-YuzuChaN/maimaiDX)：PRiSM PLUS Rating 背景和 CN1.56 数字资源。
+- [ChiffonMai](https://github.com/ChiffonMai-Labs/ChiffonMai)：舞萌 DX 2027（CiRCLE）Rating 底板（含 16000+ 虹极框）与 14000+ 星级徽章素材。
+- [maimaiDX](https://github.com/Yuri-YuzuChaN/maimaiDX)：CN1.56 数字资源与版本规则参考。
 - [官方 NET](https://maimaidx.jp/maimai-mobile/img/trophy_normal.png)：普通称号底板与 `music_icon_*.png` 评价、FC/AP/FS/FDX 状态图标。
 - [DXRating](https://dxrating.net/)：曲目、谱面定数、作者和曲绘（CC BY-NC 4.0，仅限非商业使用；与本模块禁止商用的条款一致）。
 - [LeonardSEO/liquid-glass-react](https://github.com/LeonardSEO/liquid-glass-react) 与 [ybouane/liquidglass](https://github.com/ybouane/liquidglass)：玻璃背景采样、高光和缓存思路参考；未引入其框架或依赖。

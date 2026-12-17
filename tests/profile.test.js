@@ -469,8 +469,12 @@ test('B50 换歌后快速刷新仍能从全量分片缓存命中新曲', async (
   assert.deepEqual(fake.calls.net.map(call => call.url), [USERDATA_URL, RATING_URL, CATALOG_URL, RATING_URL]);
 });
 
-test('单曲 Rating 计算覆盖评级系数边界与异常输入', () => {
+test('单曲 Rating 计算覆盖评级系数边界、2027 AP +1 与异常输入', () => {
   assert.equal(MaiProfile.scoreRating(14.9, 1005678), 335);
+  assert.equal(MaiProfile.scoreRating(14.9, 1005678, 'ap'), 336);
+  assert.equal(MaiProfile.scoreRating(14.9, 1005678, 'app'), 336);
+  assert.equal(MaiProfile.scoreRating(14.9, 1005678, 'fc'), 335);
+  assert.equal(MaiProfile.scoreRating(14.9, 1010000), 336);
   assert.equal(MaiProfile.scoreRating(13.0, 1004999), 290);
   assert.equal(MaiProfile.scoreRating(13.0, 1000000), 280);
   assert.equal(MaiProfile.scoreRating(14.4, 999999), 308);
@@ -478,6 +482,64 @@ test('单曲 Rating 计算覆盖评级系数边界与异常输入', () => {
   assert.equal(MaiProfile.scoreRating(13.0, 970000), 252);
   assert.equal(MaiProfile.scoreRating(13.0, 50000), 0);
   assert.equal(MaiProfile.scoreRating(0, 1005000), null);
+});
+
+test('舞萌 DX 2027 dxdata：正确映射 remaster、优先采用国服定数并在旧缓存升级时自动重拉', async () => {
+  const dxdata = {
+    schemaVersion: 1,
+    songs: [{
+      title: '2027 测试曲', artist: '作者', imageName: 'c2027', version: 'CiRCLE',
+      sheets: [
+        {
+          internalId: 11761, type: 'dx', difficulty: 'remaster', level: '14+',
+          internalLevelValue: 14.6,
+          serverOverrides: { cn: { level: '14', levelValue: 14.5 } },
+          multiverInternalLevelValue: { 'CiRCLE': 14.4, 'CiRCLE PLUS': 14.5 },
+          noteCounts: { total: 800 }
+        },
+        {
+          internalId: 11847, type: 'dx', difficulty: 'master', level: '13+',
+          internalLevelValue: 13.9,
+          multiverInternalLevelValue: { 'CiRCLE': 13.7, 'CiRCLE PLUS': 13.8 },
+          noteCounts: { total: 600 }
+        }
+      ]
+    }]
+  };
+  const fake = boundBridge({
+    files: {
+      'cache/catalog/1.json': JSON.stringify({
+        '11761': { title: '旧缓存', type: 'DX', level: ['', '', '', '14'], ds: [0, 0, 0, 14.0], maxDx: [0, 0, 0, 100], artist: '', coverUrl: '' }
+      })
+    },
+    routes: {
+      ...successfulRoutes(),
+      [CATALOG_URL]: jsonRoute(dxdata),
+      [RATING_URL]: jsonRoute({
+        userRating: ratingData({
+          ratingList: [{ musicId: 11761, level: 4, achievement: 1010000, romVersion: 26000 }],
+          newRatingList: [{ musicId: 11847, level: 3, achievement: 1005000, romVersion: 26000 }]
+        })
+      })
+    }
+  });
+  const repository = MaiProfile.createRepository(fake.bridge);
+  const profile = await repository.refreshFull(OFFICIAL_QR, 'token');
+  assert.equal(profile.b35[0].level_index, 4);
+  assert.equal(profile.b35[0].level, '14', '优先使用国服 serverOverrides.cn 标级');
+  assert.equal(profile.b35[0].ds, 14.5, '优先使用国服 serverOverrides.cn 定数而非日服 MAGiCAL');
+  assert.equal(profile.b35[0].fc, 'app', '101.0000% 自动标记 AP+');
+  assert.equal(profile.b35[0].ra, 327, '14.5 SSS+ 基础 326 + AP 加分 1 = 327');
+  assert.equal(profile.b15[0].ds, 13.8, '无 cn override 时优先使用 CiRCLE PLUS 定数而非日服 MAGiCAL');
+
+  // 写入无 v 字段的旧分片缓存，确认 ensureCatalog 会自动刷新升级
+  fake.files['cache/catalog/1.json'] = JSON.stringify({
+    '11761': { title: '旧缓存', type: 'DX', level: ['', '', '', '', '14+'], ds: [0, 0, 0, 0, 14.6], maxDx: [0, 0, 0, 0, 2400], artist: '', coverUrl: '' }
+  });
+  const catalogCallsBefore = fake.calls.net.filter(c => c.url === CATALOG_URL).length;
+  await repository.ensureCatalog();
+  const catalogCallsAfter = fake.calls.net.filter(c => c.url === CATALOG_URL).length;
+  assert.equal(catalogCallsAfter, catalogCallsBefore + 1, '旧版本缓存应触发主屏自动重拉 2027 曲库');
 });
 
 test('快速刷新优先采用服务端非零 rating，缺定数或空列表时保留旧 Rating', async () => {
@@ -510,4 +572,33 @@ test('快速刷新优先采用服务端非零 rating，缺定数或空列表时�
   });
   const withEmptyList = await MaiProfile.createRepository(empty.bridge).refreshFast();
   assert.equal(withEmptyList.rating, 15100, '空列表时不把原有 Rating 清零');
+});
+
+test('分片缓存读取按目标 ID 过滤，避免在背屏 QuickJS 中堆积无关曲目', async () => {
+  const shard1 = {};
+  for (let i = 0; i < 40; i++) {
+    const id = 10001 + i * 8;
+    shard1[String(id)] = { v: 2, title: '无关曲' + i, type: 'DX', level: ['1', '2', '3', '13'], ds: [1, 2, 3, 13.0], maxDx: [1, 1, 1, 100], artist: '', coverUrl: '' };
+  }
+  shard1['11761'] = { v: 2, title: '目标曲', type: 'DX', level: ['5', '7+', '11', '13+'], ds: [5.0, 7.8, 11.0, 13.8], maxDx: [100, 200, 300, 2100], artist: 'A', coverUrl: '' };
+  const fake = boundBridge({
+    files: {
+      'cache/catalog/1.json': JSON.stringify(shard1),
+      'cache/catalog/7.json': JSON.stringify({
+        '11847': { v: 2, title: '目标新曲', type: 'STD', level: ['4', '6', '9', '12'], ds: [4.0, 6.0, 9.0, 12.0], maxDx: [100, 200, 300, 1800], artist: 'B', coverUrl: '' }
+      })
+    },
+    storage: {
+      ratingToken: 'rt-1',
+      profile: {
+        ...MaiProfile.emptyProfile(),
+        account: 'acct-existing',
+        b35: [{ song_id: 11761, title: '目标曲', type: 'DX', level_index: 3, level: '13+', ds: 13.8, achievements: 100.5 }],
+        b15: []
+      }
+    }
+  });
+  const repository = MaiProfile.createRepository(fake.bridge);
+  const catalog = await repository.ensureCatalog();
+  assert.deepEqual(Object.keys(catalog), ['11761'], '同分片内未命中的曲目不应留在内存 map 中');
 });

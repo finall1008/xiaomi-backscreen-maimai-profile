@@ -23,12 +23,14 @@
   var CATALOG_CACHE_PATH = 'cache/catalog-slim.json';
   var CATALOG_CACHE_DIR = 'cache/catalog';
   var CATALOG_SHARDS = 8;
+  var CATALOG_VERSION = 2;
+  var CN_VERSION_FALLBACKS = ['CiRCLE PLUS', 'CiRCLE'];
 
   var API_BASE = 'https://wmapi.cloud.finall1008.top:7999';
   var CHALLENGE_URL = API_BASE + '/challenge';
   var CATALOG_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
   var DX_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
-  var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, 're:master': 4 };
+  var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, remaster: 4, 're:master': 4 };
   var TROPHY_API = 'https://maimai.lxns.net/api/v0/maimai/trophy/';
   var ASSET_BASE = 'https://assets2.lxns.net/maimai/';
   var RANK_BASE = 'https://maimai.lxns.net/assets/maimai/';
@@ -206,7 +208,23 @@
     [100000, 16]
   ];
 
-  function scoreRating(ds, rawAchievement) {
+  function normalizeCombo(value) {
+    if (typeof value === 'string') {
+      var trimmed = value.trim().toLowerCase();
+      if (trimmed === 'fc' || trimmed === 'fcp' || trimmed === 'ap' || trimmed === 'app') return trimmed;
+      if (trimmed === 'fc+') return 'fcp';
+      if (trimmed === 'ap+') return 'app';
+      return '';
+    }
+    var num = toInt(value, 0);
+    if (num === 1) return 'fc';
+    if (num === 2) return 'fcp';
+    if (num === 3) return 'ap';
+    if (num === 4) return 'app';
+    return '';
+  }
+
+  function scoreRating(ds, rawAchievement, fc) {
     var level = Number(ds);
     var raw = Math.trunc(Number(rawAchievement));
     if (!isFinite(level) || level <= 0 || !isFinite(raw) || raw < 0) return null;
@@ -218,7 +236,10 @@
       }
     }
     var capped = raw > 1005000 ? 1005000 : raw;
-    return Math.floor((Math.round(level * 10) * factor10 * capped) / 100000000);
+    var combo = normalizeCombo(fc);
+    // 舞萌 DX 2027 (CiRCLE)：AP / AP+ 单曲 Rating 额外 +1；101.0000% 必为 AP+。
+    var apBonus = (combo === 'ap' || combo === 'app' || (fc === undefined && raw >= 1010000)) ? 1 : 0;
+    return Math.floor((Math.round(level * 10) * factor10 * capped) / 100000000) + apBonus;
   }
 
   function gradeFor(achievement) {
@@ -426,10 +447,25 @@
 
     async function readCatalogCache(ids) {
       var map = {};
+      var need = null;
+      if (ids && ids.length) {
+        need = {};
+        ids.forEach(function (id) { need[String(id)] = true; });
+      }
+      function pickFrom(source) {
+        if (!source || typeof source !== 'object') return;
+        if (need) {
+          Object.keys(need).forEach(function (key) {
+            if (source[key] && !map[key]) map[key] = source[key];
+          });
+        } else {
+          Object.keys(source).forEach(function (key) { map[key] = source[key]; });
+        }
+      }
       try {
         var legacy = await bridge.files.readText(CATALOG_CACHE_PATH);
         var parsed = legacy ? JSON.parse(legacy) : null;
-        if (parsed && typeof parsed === 'object') map = parsed;
+        pickFrom(parsed);
       } catch (error) { /* 旧单文件缓存不存在。 */ }
       var missing = (ids || []).filter(function (id) { return !map[String(id)]; });
       var shards = {};
@@ -442,9 +478,7 @@
         try {
           var text = await bridge.files.readText(CATALOG_CACHE_DIR + '/' + keys[i] + '.json');
           var part = text ? JSON.parse(text) : null;
-          if (part && typeof part === 'object') {
-            Object.keys(part).forEach(function (key) { map[key] = part[key]; });
-          }
+          pickFrom(part);
         } catch (error) { /* 分片尚未写入。 */ }
       }
       return map;
@@ -480,6 +514,28 @@
       return ids;
     }
 
+    function resolveSheetLevel(sheet) {
+      var cn = sheet && sheet.serverOverrides && sheet.serverOverrides.cn;
+      var multiver = sheet && sheet.multiverInternalLevelValue;
+      var level = cn && cn.level !== undefined && cn.level !== null && cn.level !== ''
+        ? toText(cn.level, '')
+        : toText(sheet && sheet.level, '');
+      var ds = null;
+      if (cn && cn.levelValue !== undefined && cn.levelValue !== null && isFinite(Number(cn.levelValue))) {
+        ds = Number(cn.levelValue);
+      } else if (multiver && typeof multiver === 'object') {
+        for (var i = 0; i < CN_VERSION_FALLBACKS.length; i++) {
+          var candidate = multiver[CN_VERSION_FALLBACKS[i]];
+          if (candidate !== undefined && candidate !== null && isFinite(Number(candidate))) {
+            ds = Number(candidate);
+            break;
+          }
+        }
+      }
+      if (ds === null) ds = Number(sheet && sheet.internalLevelValue) || 0;
+      return { level: level, ds: ds };
+    }
+
     function catalogMap(raw) {
       var songs = Array.isArray(raw) ? raw : raw && Array.isArray(raw.songs) ? raw.songs : null;
       if (!songs) throw new Error('曲目数据格式错误');
@@ -490,6 +546,7 @@
           var legacyId = toInt(song.id, 0);
           if (legacyId <= 0) return;
           map[String(legacyId)] = {
+            v: CATALOG_VERSION,
             title: toText(song.title, ''),
             type: toText(song.type, 'DX'),
             level: Array.isArray(song.level) ? song.level : [],
@@ -510,6 +567,7 @@
           var entry = groups[key];
           if (!entry) {
             entry = groups[key] = {
+              v: CATALOG_VERSION,
               title: toText(song.title, ''),
               type: toText(sheet.type, 'DX').toUpperCase(),
               level: [],
@@ -519,8 +577,9 @@
               coverUrl: coverUrl
             };
           }
-          entry.level[index] = toText(sheet.level, '');
-          entry.ds[index] = Number(sheet.internalLevelValue) || 0;
+          var resolved = resolveSheetLevel(sheet);
+          entry.level[index] = resolved.level;
+          entry.ds[index] = resolved.ds;
           entry.maxDx[index] = sheet.noteCounts && isFinite(Number(sheet.noteCounts.total))
             ? Number(sheet.noteCounts.total) * 3 : 0;
         });
@@ -539,12 +598,14 @@
       return filtered;
     }
 
-    function coversIds(map, ids) {
+    function coversIds(map, ids, requireCurrentVersion) {
       if (!map || !ids) return true;
       return ids.every(function (id) {
         var entry = map[String(id)];
-        // 旧版 50 首缓存没有 maxDx；升级后强制重新拉全量数据。
-        return !!entry && Array.isArray(entry.maxDx) && entry.maxDx.length > 0;
+        // 旧版 50 首缓存没有 maxDx；主屏升级到 2027 后要求重新拉取国服定数与 Re:MASTER 谱面。
+        if (!entry || !Array.isArray(entry.maxDx) || entry.maxDx.length === 0) return false;
+        if (requireCurrentVersion && entry.v !== CATALOG_VERSION) return false;
+        return true;
       });
     }
 
@@ -583,6 +644,8 @@
       if (songId <= 0 || levelIndex < 0 || levelIndex > 4 || !song || !isFinite(rawAchievement)) return null;
       var ds = Number(song.ds[levelIndex]) || 0;
       var achievement = rawAchievement / 10000;
+      var fc = normalizeCombo(item.fc !== undefined ? item.fc : item.comboStatus);
+      if (!fc && Math.trunc(rawAchievement) >= 1010000) fc = 'app';
       return {
         song_id: songId,
         title: song.title,
@@ -592,9 +655,9 @@
         ds: ds,
         achievements: achievement,
         dxScore: null,
-        ra: scoreRating(ds, rawAchievement),
+        ra: scoreRating(ds, rawAchievement, fc || undefined),
         rate: gradeFor(achievement),
-        fc: '',
+        fc: fc,
         fs: '',
         coverUrl: toText(song.coverUrl, ''),
         artist: toText(song.artist, ''),
@@ -909,7 +972,7 @@
         });
         if (!ids.length) return null;
         var cached = await readCatalogCache(ids);
-        if (cached && coversIds(cached, ids)) return cached;
+        if (cached && coversIds(cached, ids, true)) return cached;
         return loadCatalog(true, ids);
       }
     };

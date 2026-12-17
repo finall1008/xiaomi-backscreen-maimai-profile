@@ -268,7 +268,7 @@ body {
 .turnstile-frame {
   display: block;
   width: 100%;
-  min-height: 320px;
+  min-height: 220px;
   margin: 0 0 12px;
   border: 1px solid var(--line);
   border-radius: 12px;

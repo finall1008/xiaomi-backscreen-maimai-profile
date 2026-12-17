@@ -8,7 +8,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 const ORIGIN = 'https://wmapi.cloud.finall1008.top:7999';
 const CHALLENGE = ORIGIN + '/challenge';
 
-function bootWebui(repository) {
+function bootWebui(repository, options = {}) {
   const nodes = new Map();
   const snapshots = [];
   function node(id) {
@@ -17,6 +17,7 @@ function bootWebui(repository) {
         value: '', hidden: false, textContent: '', disabled: false, listeners: {},
         contentWindow: {}, src: '',
         addEventListener(type, fn) { this.listeners[type] = fn; },
+        removeEventListener(type, fn) { if (this.listeners[type] === fn) delete this.listeners[type]; },
         focus() { this.focused = true; },
         blur() { this.focused = false; },
         scrollIntoView() { this.scrolled = true; }
@@ -26,6 +27,7 @@ function bootWebui(repository) {
   }
   const listeners = {};
   const timers = [];
+  const intervals = [];
   const storageValues = {};
   const bridge = {
     module: {}, config: {},
@@ -47,24 +49,35 @@ function bootWebui(repository) {
     },
     setTimeout(fn) { timers.push(fn); return timers.length; },
     clearTimeout() {},
+    setInterval(fn) { intervals.push(fn); return intervals.length; },
+    clearInterval() {},
     MaiRenderer: { create() { return { setProfile() {}, setRefreshState() {}, requestDraw() {}, size: {} }; } },
     MaiPullRefresh: { attach() {} },
-    MaiPrepareDisplay: { async prepare() { return []; } }
+    MaiPrepareDisplay: { async prepare() { return []; } },
+    ...(options.window || {})
   };
   const document = { readyState: 'complete', getElementById: node, addEventListener() {}, visibilityState: 'visible' };
   const api = { ...MaiProfile, challengeUrl: CHALLENGE, createRepository: () => repository };
   vm.runInNewContext(readFileSync('src/webui.js', 'utf8'), {
     window, document, MaiProfile: api
   });
-  function emitTurnstile(token) {
+  function emitTurnstile(token, source) {
     const frame = node('turnstile-frame');
     (listeners.message || []).forEach(fn => fn({
-      source: frame.contentWindow,
+      source: source || frame.contentWindow,
       origin: ORIGIN,
       data: { type: 'maimai-turnstile', token: token }
     }));
   }
-  return { node, snapshots, emitTurnstile, listeners, window, storageValues };
+  function emitTurnstileMessage(data, source) {
+    const frame = node('turnstile-frame');
+    (listeners.message || []).forEach(fn => fn({
+      source: source || frame.contentWindow,
+      origin: ORIGIN,
+      data
+    }));
+  }
+  return { node, snapshots, emitTurnstile, emitTurnstileMessage, listeners, window, storageValues, timers, intervals };
 }
 
 function pageText(node) {
@@ -302,6 +315,68 @@ test('quick refresh releases buttons before long asset preparation finishes', as
   await settle();
   await settle();
   assert.equal(node('status').textContent, '快速刷新已完成');
+});
+
+test('Turnstile popup flow opens top-level window when supported, closes it on token, and exposes reload/error code in iframe fallback', async () => {
+  const openedUrls = [];
+  const popupWindow = { closed: false, close() { this.closed = true; } };
+  const calls = [];
+  let profile = { ...MaiProfile.emptyProfile(), account: 'acct-1' };
+  const repository = {
+    async getSettings() { return { accountId: 'acct-1' }; },
+    async getProfile() { return profile; },
+    async getImages() { return {}; },
+    async refreshFull(qr, token) {
+      calls.push({ qr, token });
+      profile = { ...profile, name: '弹窗玩家', fullUpdatedAt: 999 };
+      return profile;
+    },
+    async prepareImages() { return { images: {}, warnings: [] }; }
+  };
+  const { node, emitTurnstile } = bootWebui(repository, {
+    window: {
+      MaiWebRequest: async () => ({ status: 200, body: '<script>window.opener.postMessage({}, "*")</script>' }),
+      open(url) { openedUrls.push(url); return popupWindow; }
+    }
+  });
+  await settle();
+  await settle();
+
+  node('full-qr').value = 'qr-popup';
+  node('full-confirm').listeners.click();
+  await settle();
+  assert.equal(node('turnstile-panel').hidden, false);
+  assert.equal(node('turnstile-panel').scrolled, true, '弹出人机验证面板时自动滚入视口');
+  assert.equal(openedUrls.length, 1);
+  assert.match(openedUrls[0], /\?mode=popup&v=/);
+  assert.equal(node('turnstile-frame').hidden, true);
+  emitTurnstile('popup-token', popupWindow);
+  await settle();
+  await settle();
+  assert.deepEqual(calls, [{ qr: 'qr-popup', token: 'popup-token' }]);
+  assert.equal(popupWindow.closed, true, '拿到 token 后关闭独立验证窗口');
+
+  // 弹窗被拦截时无缝回退页内 iframe，支持重载并透传 Turnstile 错误码
+  const fallback = bootWebui(repository, {
+    window: {
+      MaiWebRequest: async () => ({ status: 200, body: '<script>window.opener.postMessage({}, "*")</script>' }),
+      open() { return null; }
+    }
+  });
+  await settle();
+  await settle();
+  fallback.node('full-qr').value = 'qr-iframe';
+  fallback.node('full-confirm').listeners.click();
+  await settle();
+  assert.equal(fallback.node('turnstile-frame').hidden, false);
+  const firstSrc = fallback.node('turnstile-frame').src;
+  assert.ok(firstSrc.startsWith(CHALLENGE + '?v='));
+  fallback.node('turnstile-reload').listeners.click();
+  assert.ok(fallback.node('turnstile-frame').src.startsWith(CHALLENGE + '?v='));
+  fallback.emitTurnstileMessage({ type: 'maimai-turnstile-error', code: '600010' });
+  await settle();
+  await settle();
+  assert.match(fallback.node('error').textContent, /600010/);
 });
 
 test('disclaimer uses required red emphasis and no AWMC credit', () => {
