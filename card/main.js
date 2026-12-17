@@ -28,7 +28,6 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
   var CATALOG_VERSION = 2;
   var CN_VERSION_FALLBACKS = ['CiRCLE PLUS', 'CiRCLE'];
   var API_BASE = 'https://wmapi.cloud.finall1008.top:7999';
-  var CHALLENGE_URL = API_BASE + '/challenge';
   var CATALOG_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
   var DX_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
   var DIFFICULTY_INDEX = {
@@ -379,15 +378,11 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _requestJson.apply(this, arguments);
     }
-    function selfHeaders(turnstileToken) {
-      var headers = {
-        Accept: 'application/json'
+    function selfHeaders() {
+      return {
+        Accept: 'application/json',
+        'Content-Type': 'application/json'
       };
-      if (turnstileToken !== undefined && turnstileToken !== null && turnstileToken !== '') {
-        headers['Content-Type'] = 'application/json';
-        headers['CF-Turnstile-Response'] = String(turnstileToken);
-      }
-      return headers;
     }
 
     /** config.settings：三端共享，只保存本机缓存归属。 */
@@ -444,7 +439,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       return _writeProfile.apply(this, arguments);
     }
     /**
-     * SGWCMAID + Turnstile -> /v1/userdata。二维码只用于当次请求，不写入存储。
+     * SGWCMAID -> /v1/userdata。二维码只用于当次请求，不写入存储。
      * 成功后才返回 userData 和 ratingToken。
      */
     function _writeProfile() {
@@ -454,19 +449,16 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _writeProfile.apply(this, arguments);
     }
-    function requestUserData(_x4, _x5) {
+    function requestUserData(_x4) {
       return _requestUserData.apply(this, arguments);
     }
     function _requestUserData() {
-      _requestUserData = _asyncToGenerator(function* (qrInput, turnstileToken) {
+      _requestUserData = _asyncToGenerator(function* (qrInput) {
         var qrCode = standardQrCode(qrInput);
-        if (typeof turnstileToken !== 'string' || turnstileToken.trim() === '') {
-          throw new Error('请先完成人机验证');
-        }
         var reply = yield requestJson({
           url: API_BASE + '/v1/userdata',
           method: 'POST',
-          headers: selfHeaders(turnstileToken.trim()),
+          headers: selfHeaders(),
           body: JSON.stringify({
             sgwcmAimeId: qrCode
           }),
@@ -483,7 +475,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _requestUserData.apply(this, arguments);
     }
-    function loadRating(_x6) {
+    function loadRating(_x5) {
       return _loadRating.apply(this, arguments);
     }
     function _loadRating() {
@@ -510,7 +502,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       var n = toInt(id, 0);
       return (n % CATALOG_SHARDS + CATALOG_SHARDS) % CATALOG_SHARDS;
     }
-    function readCatalogCache(_x7) {
+    function readCatalogCache(_x6) {
       return _readCatalogCache.apply(this, arguments);
     }
     function _readCatalogCache() {
@@ -562,7 +554,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _readCatalogCache.apply(this, arguments);
     }
-    function writeCatalogCache(_x8) {
+    function writeCatalogCache(_x7) {
       return _writeCatalogCache.apply(this, arguments);
     }
     function _writeCatalogCache() {
@@ -695,7 +687,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
      * 设置页 WebView 可以接收完整库。缓存全部曲目的精简条目并按 ID 分片，
      * 这样 B50 换歌后仍能按当前 ID 读取对应分片，不会只缓存旧 50 首。
      */
-    function loadCatalog(_x9, _x0) {
+    function loadCatalog(_x8, _x9) {
       return _loadCatalog.apply(this, arguments);
     }
     function _loadCatalog() {
@@ -782,7 +774,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       }
       return next;
     }
-    function resolveTitle(_x1, _x10) {
+    function resolveTitle(_x0, _x1) {
       return _resolveTitle.apply(this, arguments);
     }
     function _resolveTitle() {
@@ -815,11 +807,11 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _resolveTitle.apply(this, arguments);
     }
-    function buildFullProfile(_x11, _x12, _x13, _x14, _x15) {
+    function buildFullProfile(_x10, _x11, _x12, _x13, _x14) {
       return _buildFullProfile.apply(this, arguments);
     }
     /**
-     * 重新绑定：成功后才替换绑定和缓存。二维码与 Turnstile token 都不落盘。
+     * 重新绑定：成功后才替换绑定和缓存。二维码不落盘。
      * accountId 只是本机缓存归属，不包含游戏 UserID。
      */
     function _buildFullProfile() {
@@ -844,13 +836,13 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _buildFullProfile.apply(this, arguments);
     }
-    function bindFast(_x16, _x17) {
+    function bindFast(_x15) {
       return _bindFast.apply(this, arguments);
     }
     /** 当前资料：缓存所属本机绑定与当前配置不一致时返回空资料。 */
     function _bindFast() {
-      _bindFast = _asyncToGenerator(function* (qrInput, turnstileToken) {
-        var fetched = yield requestUserData(qrInput, turnstileToken);
+      _bindFast = _asyncToGenerator(function* (qrInput) {
+        var fetched = yield requestUserData(qrInput);
         var accountId = newAccountId();
         var rating = null,
           catalog = null;
@@ -894,7 +886,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _getProfile.apply(this, arguments);
     }
-    function ensureAccount(_x18) {
+    function ensureAccount(_x16) {
       return _ensureAccount.apply(this, arguments);
     }
     /** 用已保存的 ratingToken 刷新 B35/B15；不读取二维码，不再要 Turnstile。 */
@@ -911,7 +903,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     function refreshFast() {
       return _refreshFast.apply(this, arguments);
     }
-    /** 完整资料：需要二维码 + Turnstile；成功后替换资料并保存新的 ratingToken。 */
+    /** 完整资料：需要二维码；成功后替换资料并保存新的 ratingToken。 */
     function _refreshFast() {
       _refreshFast = _asyncToGenerator(function* () {
         var settings = yield getCardSettings();
@@ -937,16 +929,16 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _refreshFast.apply(this, arguments);
     }
-    function refreshFull(_x19, _x20) {
+    function refreshFull(_x17) {
       return _refreshFull.apply(this, arguments);
     }
     function _refreshFull() {
-      _refreshFull = _asyncToGenerator(function* (qrInput, turnstileToken) {
+      _refreshFull = _asyncToGenerator(function* (qrInput) {
         var settings = yield getCardSettings();
         var accountId = settings.accountId;
         if (accountId === '') throw new Error('请先绑定账号');
         var previous = yield getProfile();
-        var fetched = yield requestUserData(qrInput, turnstileToken);
+        var fetched = yield requestUserData(qrInput);
         var rating = null,
           catalog = null;
         try {
@@ -964,7 +956,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _refreshFull.apply(this, arguments);
     }
-    function readCachedImage(_x21) {
+    function readCachedImage(_x18) {
       return _readCachedImage.apply(this, arguments);
     }
     /** 读取当前资料对应的图片缓存；只返回可用项。缓存路径按 kind+id，不会跨 id 冒用。 */
@@ -979,7 +971,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _readCachedImage.apply(this, arguments);
     }
-    function readProfileImages(_x22, _x23) {
+    function readProfileImages(_x19, _x20) {
       return _readProfileImages.apply(this, arguments);
     }
     function _readProfileImages() {
@@ -997,7 +989,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _readProfileImages.apply(this, arguments);
     }
-    function getImages(_x24) {
+    function getImages(_x21) {
       return _getImages.apply(this, arguments);
     }
     /**
@@ -1027,7 +1019,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
       });
       return _getImages.apply(this, arguments);
     }
-    function prepareImages(_x25, _x26) {
+    function prepareImages(_x22, _x23) {
       return _prepareImages.apply(this, arguments);
     }
     function _prepareImages() {
@@ -1172,8 +1164,7 @@ function _asyncToGenerator(n) { return function () { var t = this, e = arguments
     imageIdFields: IMAGE_ID_FIELDS,
     fullTimeoutMs: FULL_TIMEOUT_MS,
     maxCacheBytes: MAX_CACHE_BYTES,
-    apiBase: API_BASE,
-    challengeUrl: CHALLENGE_URL
+    apiBase: API_BASE
   };
   global.MaiProfile = api;
 

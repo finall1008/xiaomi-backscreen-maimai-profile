@@ -27,7 +27,6 @@
   var CN_VERSION_FALLBACKS = ['CiRCLE PLUS', 'CiRCLE'];
 
   var API_BASE = 'https://wmapi.cloud.finall1008.top:7999';
-  var CHALLENGE_URL = API_BASE + '/challenge';
   var CATALOG_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
   var DX_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
   var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, remaster: 4, 're:master': 4 };
@@ -365,13 +364,8 @@
       }
     }
 
-    function selfHeaders(turnstileToken) {
-      var headers = { Accept: 'application/json' };
-      if (turnstileToken !== undefined && turnstileToken !== null && turnstileToken !== '') {
-        headers['Content-Type'] = 'application/json';
-        headers['CF-Turnstile-Response'] = String(turnstileToken);
-      }
-      return headers;
+    function selfHeaders() {
+      return { Accept: 'application/json', 'Content-Type': 'application/json' };
     }
 
     /** config.settings：三端共享，只保存本机缓存归属。 */
@@ -405,18 +399,15 @@
     }
 
     /**
-     * SGWCMAID + Turnstile -> /v1/userdata。二维码只用于当次请求，不写入存储。
+     * SGWCMAID -> /v1/userdata。二维码只用于当次请求，不写入存储。
      * 成功后才返回 userData 和 ratingToken。
      */
-    async function requestUserData(qrInput, turnstileToken) {
+    async function requestUserData(qrInput) {
       var qrCode = standardQrCode(qrInput);
-      if (typeof turnstileToken !== 'string' || turnstileToken.trim() === '') {
-        throw new Error('请先完成人机验证');
-      }
       var reply = await requestJson({
         url: API_BASE + '/v1/userdata',
         method: 'POST',
-        headers: selfHeaders(turnstileToken.trim()),
+        headers: selfHeaders(),
         body: JSON.stringify({ sgwcmAimeId: qrCode }),
         timeoutMs: FULL_TIMEOUT_MS
       });
@@ -737,11 +728,11 @@
     }
 
     /**
-     * 重新绑定：成功后才替换绑定和缓存。二维码与 Turnstile token 都不落盘。
+     * 重新绑定：成功后才替换绑定和缓存。二维码不落盘。
      * accountId 只是本机缓存归属，不包含游戏 UserID。
      */
-    async function bindFast(qrInput, turnstileToken) {
-      var fetched = await requestUserData(qrInput, turnstileToken);
+    async function bindFast(qrInput) {
+      var fetched = await requestUserData(qrInput);
       var accountId = newAccountId();
       var rating = null, catalog = null;
       try {
@@ -805,13 +796,13 @@
       return next;
     }
 
-    /** 完整资料：需要二维码 + Turnstile；成功后替换资料并保存新的 ratingToken。 */
-    async function refreshFull(qrInput, turnstileToken) {
+    /** 完整资料：需要二维码；成功后替换资料并保存新的 ratingToken。 */
+    async function refreshFull(qrInput) {
       var settings = await getCardSettings();
       var accountId = settings.accountId;
       if (accountId === '') throw new Error('请先绑定账号');
       var previous = await getProfile();
-      var fetched = await requestUserData(qrInput, turnstileToken);
+      var fetched = await requestUserData(qrInput);
       var rating = null, catalog = null;
       try {
         rating = await loadRating(fetched.token);
@@ -999,8 +990,7 @@
     imageIdFields: IMAGE_ID_FIELDS,
     fullTimeoutMs: FULL_TIMEOUT_MS,
     maxCacheBytes: MAX_CACHE_BYTES,
-    apiBase: API_BASE,
-    challengeUrl: CHALLENGE_URL
+    apiBase: API_BASE
   };
 
   global.MaiProfile = api;

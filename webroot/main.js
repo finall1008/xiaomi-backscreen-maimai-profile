@@ -27,7 +27,6 @@
   var CN_VERSION_FALLBACKS = ['CiRCLE PLUS', 'CiRCLE'];
 
   var API_BASE = 'https://wmapi.cloud.finall1008.top:7999';
-  var CHALLENGE_URL = API_BASE + '/challenge';
   var CATALOG_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
   var DX_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
   var DIFFICULTY_INDEX = { basic: 0, advanced: 1, expert: 2, master: 3, remaster: 4, 're:master': 4 };
@@ -365,13 +364,8 @@
       }
     }
 
-    function selfHeaders(turnstileToken) {
-      var headers = { Accept: 'application/json' };
-      if (turnstileToken !== undefined && turnstileToken !== null && turnstileToken !== '') {
-        headers['Content-Type'] = 'application/json';
-        headers['CF-Turnstile-Response'] = String(turnstileToken);
-      }
-      return headers;
+    function selfHeaders() {
+      return { Accept: 'application/json', 'Content-Type': 'application/json' };
     }
 
     /** config.settings：三端共享，只保存本机缓存归属。 */
@@ -405,18 +399,15 @@
     }
 
     /**
-     * SGWCMAID + Turnstile -> /v1/userdata。二维码只用于当次请求，不写入存储。
+     * SGWCMAID -> /v1/userdata。二维码只用于当次请求，不写入存储。
      * 成功后才返回 userData 和 ratingToken。
      */
-    async function requestUserData(qrInput, turnstileToken) {
+    async function requestUserData(qrInput) {
       var qrCode = standardQrCode(qrInput);
-      if (typeof turnstileToken !== 'string' || turnstileToken.trim() === '') {
-        throw new Error('请先完成人机验证');
-      }
       var reply = await requestJson({
         url: API_BASE + '/v1/userdata',
         method: 'POST',
-        headers: selfHeaders(turnstileToken.trim()),
+        headers: selfHeaders(),
         body: JSON.stringify({ sgwcmAimeId: qrCode }),
         timeoutMs: FULL_TIMEOUT_MS
       });
@@ -737,11 +728,11 @@
     }
 
     /**
-     * 重新绑定：成功后才替换绑定和缓存。二维码与 Turnstile token 都不落盘。
+     * 重新绑定：成功后才替换绑定和缓存。二维码不落盘。
      * accountId 只是本机缓存归属，不包含游戏 UserID。
      */
-    async function bindFast(qrInput, turnstileToken) {
-      var fetched = await requestUserData(qrInput, turnstileToken);
+    async function bindFast(qrInput) {
+      var fetched = await requestUserData(qrInput);
       var accountId = newAccountId();
       var rating = null, catalog = null;
       try {
@@ -805,13 +796,13 @@
       return next;
     }
 
-    /** 完整资料：需要二维码 + Turnstile；成功后替换资料并保存新的 ratingToken。 */
-    async function refreshFull(qrInput, turnstileToken) {
+    /** 完整资料：需要二维码；成功后替换资料并保存新的 ratingToken。 */
+    async function refreshFull(qrInput) {
       var settings = await getCardSettings();
       var accountId = settings.accountId;
       if (accountId === '') throw new Error('请先绑定账号');
       var previous = await getProfile();
-      var fetched = await requestUserData(qrInput, turnstileToken);
+      var fetched = await requestUserData(qrInput);
       var rating = null, catalog = null;
       try {
         rating = await loadRating(fetched.token);
@@ -999,8 +990,7 @@
     imageIdFields: IMAGE_ID_FIELDS,
     fullTimeoutMs: FULL_TIMEOUT_MS,
     maxCacheBytes: MAX_CACHE_BYTES,
-    apiBase: API_BASE,
-    challengeUrl: CHALLENGE_URL
+    apiBase: API_BASE
   };
 
   global.MaiProfile = api;
@@ -1650,12 +1640,10 @@
     notice: '',
     rebinding: false,
     qrNoticeAcknowledged: false,
-    assetBusy: false,
-    turnstilePopupSupported: false
+    assetBusy: false
   };
 
   var dom = {};
-  var pendingTurnstile = null;
   var pendingQrNotice = null;
   var qrNoticeBypass = false;
 
@@ -1686,12 +1674,6 @@
     dom.fastQr = byId('fast-qr');
     dom.bindFast = byId('bind-fast');
     dom.rebindFast = byId('rebind-fast');
-    dom.turnstilePanel = byId('turnstile-panel');
-    dom.turnstileHint = byId('turnstile-hint');
-    dom.turnstileFrame = byId('turnstile-frame');
-    dom.turnstilePopup = byId('turnstile-popup');
-    dom.turnstileReload = byId('turnstile-reload');
-    dom.turnstileCancel = byId('turnstile-cancel');
     dom.qrNotice = byId('qr-notice');
     dom.qrNoticeNever = byId('qr-notice-never');
     dom.qrNoticeCancel = byId('qr-notice-cancel');
@@ -1700,8 +1682,6 @@
       dom.refreshFast, dom.openFull, dom.retryAssets,
       dom.fullConfirm, dom.fullCancel, dom.bindFast, dom.rebindFast
     ];
-    if (dom.turnstilePanel) dom.turnstilePanel.hidden = true;
-    if (dom.turnstileFrame) dom.turnstileFrame.src = 'about:blank';
   }
 
   /* ---------- 视图 ---------- */
@@ -1795,7 +1775,7 @@
     if (dom.fastUnbound) {
       dom.fastUnbound.hidden = bound;
       if (!bound) {
-        dom.fastUnbound.textContent = '尚未绑定账号。请粘贴一次性二维码或支持的官方图片地址；提交时会要求完成人机验证。绑定后只保存本机凭据，不保存游戏 UserID。';
+        dom.fastUnbound.textContent = '尚未绑定账号。请粘贴一次性二维码或支持的官方图片地址。绑定后只保存本机凭据，不保存游戏 UserID。';
       }
     }
     if (dom.fastUser) {
@@ -1986,186 +1966,6 @@
     });
   }
 
-  /* ---------- Cloudflare Turnstile ---------- */
-
-  function probeTurnstilePopupSupport() {
-    if (!api || !api.challengeUrl || typeof window.MaiWebRequest !== 'function') return;
-    window.MaiWebRequest({ url: api.challengeUrl, method: 'GET', timeoutMs: 8000 })
-      .then(function (reply) {
-        if (reply && reply.status >= 200 && reply.status < 300 && typeof reply.body === 'string') {
-          state.turnstilePopupSupported = reply.body.indexOf('window.opener') >= 0;
-        }
-      })
-      .catch(function () {});
-  }
-
-  function acquireTurnstile() {
-    if (pendingTurnstile) return Promise.reject(new Error('人机验证正在进行'));
-    return new Promise(function (resolve, reject) {
-      var frame = dom.turnstileFrame;
-      var panel = dom.turnstilePanel;
-      var hint = dom.turnstileHint;
-      var popupButton = dom.turnstilePopup;
-      if (!frame || !api || !api.challengeUrl) {
-        reject(new Error('人机验证组件不可用'));
-        return;
-      }
-      var originMatch = /^(https?:\/\/[^/]+)/.exec(api.challengeUrl);
-      if (!originMatch) {
-        reject(new Error('人机验证地址无效'));
-        return;
-      }
-      var origin = originMatch[1];
-      var settled = false;
-      var timer = null;
-      var slowTimer = null;
-      var popupPoll = null;
-      var activePopup = null;
-      var mode = 'iframe';
-
-      function setHint(message) {
-        if (hint) hint.textContent = message;
-      }
-      function clearSlowTimer() {
-        if (slowTimer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(slowTimer);
-        slowTimer = null;
-      }
-      function clearPopupPoll() {
-        if (popupPoll !== null && typeof window.clearInterval === 'function') window.clearInterval(popupPoll);
-        popupPoll = null;
-      }
-      function closePopup() {
-        clearPopupPoll();
-        if (activePopup) {
-          try {
-            if (!activePopup.closed && typeof activePopup.close === 'function') activePopup.close();
-          } catch (_) {}
-          activePopup = null;
-        }
-      }
-      function resetTimeout() {
-        if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
-        timer = null;
-        if (typeof window.setTimeout === 'function') {
-          timer = window.setTimeout(function () { finish(new Error('人机验证超时')); }, 120000);
-        }
-      }
-      function startSlowHint() {
-        clearSlowTimer();
-        if (typeof window.setTimeout === 'function') {
-          slowTimer = window.setTimeout(function () {
-            if (settled) return;
-            setHint(state.turnstilePopupSupported
-              ? '验证组件加载较慢，可点「在独立窗口验证」或「重新加载」，并确认网络可访问 Cloudflare。'
-              : '验证组件加载较慢，可点「重新加载」，并确认网络可访问 challenges.cloudflare.com。');
-          }, 12000);
-        }
-      }
-      function loadIframe() {
-        closePopup();
-        mode = 'iframe';
-        frame.hidden = false;
-        if (popupButton) {
-          popupButton.hidden = !(state.turnstilePopupSupported && typeof window.open === 'function');
-          popupButton.textContent = '在独立窗口验证';
-        }
-        setHint('正在加载 Cloudflare 人机验证…');
-        resetTimeout();
-        startSlowHint();
-        frame.src = api.challengeUrl + '?v=' + Date.now();
-      }
-      function openPopup() {
-        if (typeof window.open !== 'function') return false;
-        closePopup();
-        var opened = null;
-        try {
-          opened = window.open(api.challengeUrl + '?mode=popup&v=' + Date.now(), 'maimai-turnstile');
-        } catch (_) {
-          opened = null;
-        }
-        if (!opened) return false;
-        activePopup = opened;
-        mode = 'popup';
-        frame.src = 'about:blank';
-        frame.hidden = true;
-        if (popupButton) {
-          popupButton.hidden = false;
-          popupButton.textContent = '重新打开验证窗口';
-        }
-        setHint('已在独立窗口打开人机验证，完成后会自动返回继续。');
-        resetTimeout();
-        clearSlowTimer();
-        if (typeof window.setInterval === 'function') {
-          popupPoll = window.setInterval(function () {
-            if (settled || !activePopup) return;
-            if (activePopup.closed) {
-              closePopup();
-              setHint('验证窗口已关闭。可点「重新打开验证窗口」或「重新加载」改用页内验证。');
-            }
-          }, 500);
-        }
-        return true;
-      }
-      function onFrameLoad() {
-        if (settled || mode !== 'iframe' || !frame.src || frame.src === 'about:blank') return;
-        setHint('请在下框完成人机验证后继续。如验证码长时间未显示，请点「重新加载」。');
-      }
-      function cleanup() {
-        if (settled) return;
-        settled = true;
-        if (timer !== null && typeof window.clearTimeout === 'function') window.clearTimeout(timer);
-        clearSlowTimer();
-        closePopup();
-        if (typeof window.removeEventListener === 'function') window.removeEventListener('message', onMessage);
-        if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onFrameLoad);
-        frame.src = 'about:blank';
-        frame.hidden = false;
-        if (popupButton) popupButton.hidden = true;
-        if (panel) panel.hidden = true;
-        pendingTurnstile = null;
-      }
-      function finish(error, token) {
-        if (settled) return;
-        cleanup();
-        if (error) reject(error);
-        else resolve(token);
-      }
-      function onMessage(event) {
-        var validSource = (activePopup && event.source === activePopup) || event.source === frame.contentWindow;
-        if (!validSource || event.origin !== origin) return;
-        var message = event.data || {};
-        if (message.type === 'maimai-turnstile' && typeof message.token === 'string' && message.token) {
-          finish(null, message.token);
-        } else if (message.type === 'maimai-turnstile-ready') {
-          clearSlowTimer();
-          setHint(mode === 'popup' ? '请在弹出的验证窗口中完成验证。' : '请在下框完成验证后继续。');
-        } else if (message.type === 'maimai-turnstile-error') {
-          var code = message.code ? String(message.code).trim() : '';
-          finish(new Error(code ? '人机验证未通过（' + code + '）' : '人机验证未通过'));
-        }
-      }
-      window.addEventListener('message', onMessage);
-      if (typeof frame.addEventListener === 'function') frame.addEventListener('load', onFrameLoad);
-      pendingTurnstile = {
-        cancel: function () { finish(new Error('已取消人机验证')); },
-        reload: function () {
-          if (settled) return;
-          loadIframe();
-        },
-        openPopup: function () {
-          if (settled) return;
-          if (!openPopup()) loadIframe();
-        }
-      };
-      if (panel) {
-        panel.hidden = false;
-        if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'center' });
-      }
-      if (state.turnstilePopupSupported && openPopup()) return;
-      loadIframe();
-    });
-  }
-
   /* ---------- 与卡片联动 ---------- */
 
   /** 数据已经写入，通知失败只是提示卡片下次自己读取。 */
@@ -2272,10 +2072,8 @@
   }
 
   async function refreshFull(qr) {
-    return runAction('正在等待人机验证…', async function () {
-      var turnstileToken = await acquireTurnstile();
-      setStatus('正在查询完整资料…');
-      var profile = await state.repository.refreshFull(qr, turnstileToken);
+    return runAction('正在查询完整资料…', async function () {
+      var profile = await state.repository.refreshFull(qr);
       await afterProfileChanged('完整资料已保存');
       await notifyCard();
       var titleMissing = profile.titleId > 0 && !profile.title;
@@ -2337,10 +2135,8 @@
       showError(errorText(error));
       return false;
     }
-    return runAction('正在等待人机验证…', async function () {
-      var turnstileToken = await acquireTurnstile();
-      setStatus('正在绑定账号…');
-      await state.repository.bindFast(parsed, turnstileToken);
+    return runAction('正在绑定账号…', async function () {
+      await state.repository.bindFast(parsed);
       var settings = await state.repository.getSettings();
       if (!boundAccountId(settings)) throw new Error('绑定未保存本机账号');
       state.rebinding = false;
@@ -2374,15 +2170,6 @@
     if (dom.retryAssets) dom.retryAssets.addEventListener('click', function () { retryAssets(); });
     if (dom.bindFast) dom.bindFast.addEventListener('click', function () { confirmBind(); });
     if (dom.rebindFast) dom.rebindFast.addEventListener('click', beginRebind);
-    if (dom.turnstilePopup) dom.turnstilePopup.addEventListener('click', function () {
-      if (pendingTurnstile) pendingTurnstile.openPopup();
-    });
-    if (dom.turnstileReload) dom.turnstileReload.addEventListener('click', function () {
-      if (pendingTurnstile) pendingTurnstile.reload();
-    });
-    if (dom.turnstileCancel) dom.turnstileCancel.addEventListener('click', function () {
-      if (pendingTurnstile) pendingTurnstile.cancel();
-    });
     if (dom.fullQr) {
       dom.fullQr.addEventListener('keydown', function (event) {
         if (event.key === 'Enter') confirmFull();
@@ -2445,7 +2232,6 @@
         if (state.repository && typeof state.repository.ensureCatalog === 'function') {
           state.repository.ensureCatalog().catch(function () { /* 曲目缓存稍后重试 */ });
         }
-        probeTurnstilePopupSupport();
       } catch (error) {
         showError(errorText(error));
         setStatus('资料加载失败');

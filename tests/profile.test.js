@@ -175,18 +175,15 @@ function boundBridge(overrides = {}) {
   });
 }
 
-test('绑定：先 Turnstile，再 userdata -> rating -> catalog，并保存 token 而不保存 USERID', async () => {
+test('绑定：userdata -> rating -> catalog，并保存 token 而不保存 USERID', async () => {
   const fake = createFakeBridge({ routes: successfulRoutes() });
   const repository = MaiProfile.createRepository(fake.bridge);
 
-  await assert.rejects(() => repository.bindFast(OFFICIAL_QR), /请先完成人机验证/);
-  assert.equal(fake.calls.net.length, 0);
-
-  const bound = await repository.bindFast(OFFICIAL_QR, 'turnstile-token');
+  const bound = await repository.bindFast(OFFICIAL_QR);
   assert.match(bound.accountId, /^acct-/);
   assert.deepEqual(fake.calls.net.map(call => call.url), [USERDATA_URL, RATING_URL, CATALOG_URL]);
   assert.equal(fake.calls.net[0].method, 'POST');
-  assert.equal(fake.calls.net[0].headers['CF-Turnstile-Response'], 'turnstile-token');
+  assert.equal(fake.calls.net[0].headers['CF-Turnstile-Response'], undefined);
   assert.deepEqual(JSON.parse(fake.calls.net[0].body), { sgwcmAimeId: QR_CODE });
   assert.deepEqual(JSON.parse(fake.calls.net[1].body), { ratingToken: 'v1.self-token' });
   assert.deepEqual(fake.config.settings, { accountId: bound.accountId });
@@ -263,13 +260,13 @@ test('rating token 失效时保留缓存，不写坏资料', async () => {
   assert.equal(fake.storage.ratingToken, 'v1.existing');
 });
 
-test('完整资料：二维码 + Turnstile，成功后更新 token、字段和成绩', async () => {
+test('完整资料：二维码直接请求 userdata，成功后更新 token、字段和成绩', async () => {
   const fake = boundBridge();
   const repository = MaiProfile.createRepository(fake.bridge);
 
-  const profile = await repository.refreshFull(OFFICIAL_QR, 'full-turnstile');
+  const profile = await repository.refreshFull(OFFICIAL_QR);
   assert.deepEqual(fake.calls.net.map(call => call.url), [USERDATA_URL, RATING_URL, CATALOG_URL]);
-  assert.equal(fake.calls.net[0].headers['CF-Turnstile-Response'], 'full-turnstile');
+  assert.equal(fake.calls.net[0].headers['CF-Turnstile-Response'], undefined);
   assert.deepEqual(JSON.parse(fake.calls.net[0].body), { sgwcmAimeId: QR_CODE });
   assert.equal(profile.account, 'acct-existing');
   assert.equal(profile.name, '测试玩家');
@@ -281,15 +278,10 @@ test('完整资料：二维码 + Turnstile，成功后更新 token、字段和�
   assert.ok(profile.fullUpdatedAt > 200);
 });
 
-test('完整资料缺少 Turnstile 时不请求；未绑定账号直接拒绝', async () => {
-  const fake = boundBridge();
-  const repository = MaiProfile.createRepository(fake.bridge);
-  await assert.rejects(() => repository.refreshFull(OFFICIAL_QR), /请先完成人机验证/);
-  assert.equal(fake.calls.net.length, 0);
-
+test('完整资料未绑定账号直接拒绝', async () => {
   const unbound = createFakeBridge({ config: { settings: {} }, storage: {} });
   await assert.rejects(
-    () => MaiProfile.createRepository(unbound.bridge).refreshFull(OFFICIAL_QR, 'token'),
+    () => MaiProfile.createRepository(unbound.bridge).refreshFull(OFFICIAL_QR),
     /请先绑定账号/
   );
   assert.equal(unbound.calls.net.length, 0);
@@ -334,7 +326,7 @@ test('二维码解析与设置规范化', () => {
   assert.equal(MaiProfile.standardQrCode(OFFICIAL_QR), QR_CODE);
   assert.deepEqual(MaiProfile.normalizeSettings({ accountId: ' acct-1 ' }), { accountId: 'acct-1' });
   assert.deepEqual(MaiProfile.normalizeSettings({ saltUserId: '123' }), { accountId: '' });
-  assert.equal(MaiProfile.challengeUrl, 'https://wmapi.cloud.finall1008.top:7999/challenge');
+  assert.equal(MaiProfile.challengeUrl, undefined);
 });
 
 test('图片缓存仍按 kind/id 复用，并在缓存命中时不重复下载', async () => {
