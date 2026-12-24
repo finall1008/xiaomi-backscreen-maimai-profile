@@ -1,10 +1,29 @@
 /* Rear-screen entry: cached profile and manual pull-to-refresh only. */
 (function (root) {
   'use strict';
+  var LOCAL_PAGE_KEY = 'maiProfile.localPage';
+  function readLocalPage() {
+    try {
+      var store = root.localStorage;
+      if (!store) return undefined;
+      var raw = store.getItem(LOCAL_PAGE_KEY);
+      if (raw === null || raw === '') return undefined;
+      return Number(raw);
+    } catch (_) {
+      return undefined;
+    }
+  }
+  function saveLocalPage(value) {
+    try {
+      if (root.localStorage) root.localStorage.setItem(LOCAL_PAGE_KEY, String(value));
+    } catch (_) { /* ignore */ }
+  }
   function start(canvas, bridge) {
     if (root.__maiCardDispose) root.__maiCardDispose();
     var snapshot = bridge && bridge.card.readSnapshot();
-    var page = root.MaiProfile.normalizePage(snapshot && snapshot.page);
+    var localPage = readLocalPage();
+    var hasInitialPage = localPage !== undefined || (snapshot && snapshot.page !== undefined);
+    var page = root.MaiProfile.normalizePage(localPage !== undefined ? localPage : (snapshot && snapshot.page));
     var cachedProfile = snapshot && snapshot.profile;
     var cachedImages = root.MaiProfile.snapshotImages(snapshot && snapshot.images);
     var dead = false, busy = false, loadRevision = 0, clearMessage = null, pageRevision = 0;
@@ -15,8 +34,8 @@
     }
     function pageChanged(value) {
       page = value; pageRevision++;
-      // saveSnapshot updates the host's local snapshot synchronously, before sleep.
-      saveSnapshot();
+      // 页码只同步写轻量 localStorage + bridge.storage，避免每次翻页重传整份含图片快照。
+      saveLocalPage(page);
       bridge.storage.set('cardPage', page).catch(function (error) { message(error.message || '页码保存失败'); });
     }
     var renderer = root.MaiRenderer.create(canvas, { assetBase: 'assets/', page: page, onPageChange: pageChanged,
@@ -96,11 +115,11 @@
     // When AOD recovery rebuilds the runtime it only latches the first frames;
     // draw the last known profile synchronously before any bridge round trip.
     if (cachedProfile) renderer.setProfile(cachedProfile, cachedImages);
-    if (!snapshot || snapshot.page === undefined) {
+    if (!hasInitialPage) {
       var initialPageRevision = pageRevision;
       bridge.storage.get('cardPage').then(function (value) {
         if (dead || pageRevision !== initialPageRevision) return;
-        page = root.MaiProfile.normalizePage(value); renderer.setPage(page, true); saveSnapshot();
+        page = root.MaiProfile.normalizePage(value); saveLocalPage(page); renderer.setPage(page, true);
       }).catch(function (error) { message(error.message || '页码读取失败'); });
     }
     loadCache().catch(function (error) { message(error.message || '读取资料失败'); });

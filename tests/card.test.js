@@ -4,8 +4,8 @@ const vm = require('node:vm');
 const { readFileSync } = require('node:fs');
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
-function card({ snapshot = null } = {}) {
-  let requests = 0, reads = 0, finish, saved = snapshot;
+function card({ snapshot = null, local = new Map() } = {}) {
+  let requests = 0, reads = 0, finish, saved = snapshot, saveCount = 0;
   const drawn = [];
   const listeners = {}, timers = new Map();
   let timerId = 0, pull, renderOptions, page, rerolls = 0;
@@ -18,6 +18,7 @@ function card({ snapshot = null } = {}) {
   const document = { hidden: false };
   const window = {
     document,
+    localStorage: { getItem: k => local.get(k) ?? null, setItem: (k, v) => local.set(k, v) },
     addEventListener(type, fn) { listeners[type] = fn; },
     removeEventListener(type, fn) { if (listeners[type] === fn) delete listeners[type]; },
     MaiProfile: { createRepository: () => repository, normalizePage: require('../src/shared/profile.js').normalizePage, snapshotImages: require('../src/shared/profile.js').snapshotImages },
@@ -38,14 +39,15 @@ function card({ snapshot = null } = {}) {
     card: {
       onRefresh(fn) { listeners.refresh = fn; },
       readSnapshot() { return saved; },
-      saveSnapshot(value) { saved = value; }
+      saveSnapshot(value) { saveCount++; saved = value; }
     },
     config: { onChange(fn) { listeners.config = fn; } },
     storage: { async get(key) { return storage[key]; }, async set(key, value) { storage[key] = value; } }
   });
-  return { instance, listeners, timers, drawn, pull, storage, document,
+  return { instance, listeners, timers, drawn, pull, storage, local, document,
     get rerolls() { return rerolls; }, get page() { return page; },
     flip(value) { page = value; renderOptions.onPageChange(value); }, get saved() { return saved; },
+    get saveCount() { return saveCount; },
     get requests() { return requests; }, get reads() { return reads; },
     complete: () => finish() };
 }
@@ -126,16 +128,17 @@ test('a retained runtime reselects on visible notifications even when the host d
   assert.equal(c.listeners.visibilitychange, undefined);
 });
 
-test('wake restores the page synchronously; every flip updates snapshot and stored page', async () => {
+test('wake restores the page synchronously from localStorage/snapshot; flip avoids heavy snapshot upload', async () => {
   const c = card({ snapshot: { page: 2, profile: { name: '快照玩家' }, images: {} } });
   assert.equal(c.page, 2);
   c.flip(1);
-  assert.equal(c.saved.page, 1, '不得等异步缓存读取后才保存页码');
+  assert.equal(c.local.get('maiProfile.localPage'), '1', '页码同步写入轻量 localStorage');
   assert.equal(c.storage.cardPage, 1);
+  assert.equal(c.saveCount, 0, '翻页不重传含图片的大快照');
   await settle();
   c.listeners.refresh();
   await settle();
-  assert.equal(c.saved.page, 1, '刷新通知不重置页码');
+  assert.equal(c.saved.page, 1, '后续资料刷新保存快照时沿用当前页码');
   assert.equal(c.requests, 0);
   c.instance.dispose();
 });
